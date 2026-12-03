@@ -2,11 +2,15 @@
 
 ## 2.1.0
 
-- Ny kilde `control.source: emhass`: add-on-en kjører EMHASS-optimeringen selv,
-  henter planen fra `/api/v1/plan` og regner ut målene, så automasjonen,
-  `rest_command` og malsensorene i Home Assistant ikke trengs.
-- Batterispenning, SOC og nettspenning leses rett fra inverteren.
-- Fristen til kl. 08 regnes riktig også etter midnatt.
+- Ny kilde `control.source: emhass`: add-on-en kjører EMHASS-optimeringen selv
+  i bakgrunnen, henter planen fra `/api/v1/plan` og regner ut målene, så
+  automasjonen, `rest_command` og malsensorene i Home Assistant ikke trengs.
+- Utsatte laster (bil, bereder) er en liste i innstillingene.
+- Batterispenning, SOC og nettspenning leses rett fra inverteren, med
+  sjekk av at spenningen er rimelig.
+- Optimerer ikke på manglende priser, solprognose eller timer.
+- Timepriser legges på riktig kvarter (malen la prisendringer opptil 45 min
+  for sent), og fristen til kl. 08 er riktig over midnatt og ved sommertid.
 
 ## 2.0.1
 

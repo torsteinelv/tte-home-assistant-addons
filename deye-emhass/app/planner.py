@@ -2,10 +2,15 @@
 
 This replaces the Home Assistant automation + rest_command + template sensors:
 
-* build_payload() mirrors the naive_mpc_optim payload template in
-  homeassistant-config packages/emhass.yaml (prices, PV, deferrable loads).
-* targets_from_plan() mirrors the template sensors / automation that turned
-  the published plan into SOC target, charge current and export flag.
+* build_payload() builds the naive_mpc_optim request like the template in
+  homeassistant-config packages/emhass.yaml (prices, PV, deferrable loads),
+  but refuses to optimise on missing or broken inputs.
+* targets_from_plan() turns the plan into SOC target, charge current and an
+  export flag with the same rules as the old template sensors.
+
+Site specific things stay in Home Assistant: the price sensor (Norgespris +
+grid tariff), the PV forecast, and per deferrable load (car, water heater) a
+sensor with the hours it needs and an optional "run now" switch.
 """
 
 from __future__ import annotations
@@ -25,6 +30,19 @@ log = logging.getLogger(__name__)
 
 STEP = timedelta(minutes=15)
 HORIZON = 96
+MIN_PRICE_STEPS = 16  # refuse to optimise with less than 4 h of real prices
+BATTERY_V_RANGE = (42.0, 59.5)  # 14S: 3.0-4.25 V per cell
+TIMEOUT = (5, 180)  # connect, read
+
+
+class InputError(ValueError):
+    """Inputs are not good enough to optimise on."""
+
+
+@dataclass(frozen=True)
+class DeferrableLoad:
+    hours_entity: str
+    rush_entity: str = ""  # "on" = must run now (deadline = run time + 1 h)
 
 
 @dataclass(frozen=True)
@@ -35,49 +53,76 @@ class EmhassConfig:
     pv_today_entity: str = "sensor.solcast_pv_forecast_forecast_today"
     pv_tomorrow_entity: str = "sensor.solcast_pv_forecast_forecast_tomorrow"
     pv_now_entity: str = "sensor.power_pv_all"
-    def_hours_entities: tuple[str, ...] = ("sensor.def_total_hours_vvb", "sensor.def_total_hours_ev")
+    deferrable_loads: tuple[DeferrableLoad, ...] = (
+        DeferrableLoad("sensor.def_total_hours_vvb"),
+        DeferrableLoad("sensor.def_total_hours_ev", "input_boolean.tesla_lad_na"),
+    )
     def_current_state_entity: str = "sensor.def_current_state"
-    # Per deferrable load: entity that is "on" when it must run now ("" = none)
-    def_rush_entities: tuple[str, ...] = ("", "input_boolean.tesla_lad_na")
     deadline_hour: int = 8
     soc_final: float = 0.5
-    publish_prefix: str = ""  # e.g. "dev_" to publish the plan to HA as sensor.dev_*
+    publish_prefix: str | None = None  # None = don't publish; "" = standard names
     interval_s: int = 300
+
+    def entities(self) -> list[str]:
+        out = [self.load_cost_entity, self.prod_price_entity, self.pv_today_entity,
+               self.pv_tomorrow_entity, self.pv_now_entity, self.def_current_state_entity]
+        for d in self.deferrable_loads:
+            out += [d.hours_entity] + ([d.rush_entity] if d.rush_entity else [])
+        return out
 
 
 # -- inputs ------------------------------------------------------------------
 def _ts(value: str) -> datetime:
-    t = datetime.fromisoformat(value)
+    t = datetime.fromisoformat(value.replace("Z", "+00:00"))
     return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
 
 
-def _float(value: Any, default: float) -> float:
+def _num(value: Any) -> float | None:
     try:
         v = float(value)
     except (TypeError, ValueError):
-        return default
-    return v if math.isfinite(v) else default
+        return None
+    return v if math.isfinite(v) else None
 
 
-def price_series(entries: list[dict], now: datetime) -> list[float]:
-    """Expand {start, end, value} price entries into 15-minute steps from now."""
-    out: list[float] = []
+def floor_step(now: datetime) -> datetime:
+    now = now.astimezone(timezone.utc)
+    return now.replace(minute=now.minute - now.minute % 15, second=0, microsecond=0)
+
+
+def price_series(entries: list[dict], start: datetime) -> list[float]:
+    """Price for each 15-minute step from start, until the data runs out.
+
+    Each step takes the entry that contains it, so hourly prices change at the
+    right quarter. Stops at the first gap or non-numeric value (e.g. Nord Pool
+    before tomorrow's prices are published).
+    """
+    spans = []
     for e in entries:
-        start, end = _ts(e["start"]), _ts(e["end"])
-        if end <= now:
+        try:
+            spans.append((_ts(e["start"]), _ts(e["end"]), _num(e.get("value"))))
+        except (KeyError, TypeError, ValueError, AttributeError):
             continue
-        steps = int((end - start) / STEP)
-        out += [_float(e.get("value"), 0.0)] * (steps if steps > 0 else 1)
+    out: list[float] = []
+    t = start
+    while len(out) < HORIZON:
+        hit = next((v for a, b, v in spans if a <= t < b), None)
+        if hit is None:
+            break
+        out.append(hit)
+        t += STEP
     return out
 
 
 def pv_series(forecast: list[dict], pv_now: float, now: datetime) -> list[int]:
-    """Solcast 30-min forecast + current PV, interpolated to 15 minutes."""
-    future = [
-        int(_float(f.get("pv_estimate"), 0.0) * 1000)
-        for f in forecast
-        if _ts(f["period_start"]) > now - timedelta(minutes=30)
-    ]
+    """Solcast 30-min forecast + current PV, interpolated to 15 minutes (as the template)."""
+    future = []
+    for f in forecast:
+        try:
+            if _ts(f["period_start"]) > now - timedelta(minutes=30):
+                future.append(int((_num(f.get("pv_estimate")) or 0.0) * 1000))
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
     values = [int(pv_now)] + future
     out: list[int] = []
     for a, b in zip(values, values[1:]):
@@ -85,59 +130,70 @@ def pv_series(forecast: list[dict], pv_now: float, now: datetime) -> list[int]:
     return out
 
 
-def steps_until(now_local: datetime, hour: int) -> int:
-    """15-minute steps until the next given local hour (at least 1)."""
-    target = now_local.replace(hour=hour, minute=0, second=0, microsecond=0)
-    if target <= now_local:
-        target += timedelta(days=1)
-    return max(1, math.ceil((target - now_local) / STEP))
+def steps_until(now: datetime, hour: int, tz) -> int:
+    """15-minute steps until the next given local hour (at least 1), DST safe."""
+    local = now.astimezone(tz)
+    target = local.replace(hour=hour, minute=0, second=0, microsecond=0)
+    if target <= local:
+        target = (target + timedelta(days=1)).replace(hour=hour)
+    delta = target.astimezone(timezone.utc) - now.astimezone(timezone.utc)
+    return max(1, math.ceil(delta / STEP))
 
 
 def build_payload(states: dict[str, dict], cfg: EmhassConfig, soc_pct: float,
-                  now: datetime, now_local: datetime) -> dict:
+                  now: datetime, tz) -> dict:
+    """Raises InputError when the inputs are not trustworthy."""
     def attr(eid: str, name: str) -> list:
-        return ((states.get(eid) or {}).get("attributes") or {}).get(name) or []
+        v = ((states.get(eid) or {}).get("attributes") or {}).get(name)
+        return v if isinstance(v, list) else []
 
     def state(eid: str) -> Any:
         return (states.get(eid) or {}).get("state")
 
+    start = floor_step(now)
     load = price_series(attr(cfg.load_cost_entity, "raw_today")
-                        + attr(cfg.load_cost_entity, "raw_tomorrow"), now)
+                        + attr(cfg.load_cost_entity, "raw_tomorrow"), start)
     prod = price_series(attr(cfg.prod_price_entity, "raw_today")
-                        + attr(cfg.prod_price_entity, "raw_tomorrow"), now)
-    pv = pv_series(attr(cfg.pv_today_entity, "detailedForecast")
-                   + attr(cfg.pv_tomorrow_entity, "detailedForecast"),
-                   _float(state(cfg.pv_now_entity), 0.0), now)
-    if len(load) < HORIZON or len(prod) < HORIZON:
-        log.info("Price forecast shorter than horizon (%s/%s steps), padding", len(load), len(prod))
+                        + attr(cfg.prod_price_entity, "raw_tomorrow"), start)
+    if len(load) < MIN_PRICE_STEPS or len(prod) < MIN_PRICE_STEPS:
+        raise InputError(f"too few prices (buy {len(load)}, sell {len(prod)} steps)")
+    forecast = attr(cfg.pv_today_entity, "detailedForecast") + attr(cfg.pv_tomorrow_entity,
+                                                                    "detailedForecast")
+    if not forecast:
+        raise InputError("no PV forecast")
+    pv_now = _num(state(cfg.pv_now_entity))
+    pv = pv_series(forecast, pv_now if pv_now is not None else 0.0, now)
 
-    deadline = min(HORIZON, steps_until(now_local, cfg.deadline_hour))
+    deadline = min(HORIZON, steps_until(now, cfg.deadline_hour, tz))
     hours, ends = [], []
-    for i, eid in enumerate(cfg.def_hours_entities):
-        h = max(0.0, _float(state(eid), 0.0))
-        rush = i < len(cfg.def_rush_entities) and cfg.def_rush_entities[i] and \
-            state(cfg.def_rush_entities[i]) == "on"
+    for d in cfg.deferrable_loads:
+        h = _num(state(d.hours_entity))
+        if h is None:
+            raise InputError(f"{d.hours_entity} is not a number ({state(d.hours_entity)!r})")
+        h = max(0.0, h)
+        rush = bool(d.rush_entity) and state(d.rush_entity) == "on"
         if h <= 0:
             end = 0
         elif rush:
-            end = int(h * 4) + 4  # must run now: deadline = run time + 1 h
+            end = int(h * 4) + 4
         else:
             end = max(deadline, int(h * 4))
         hours.append(h)
         ends.append(min(end, HORIZON))
-    n = len(cfg.def_hours_entities)
+    n = len(cfg.deferrable_loads)
     current = state(cfg.def_current_state_entity)
     try:
-        current_state = [int(x) for x in (current if isinstance(current, list)
-                                           else json.loads(current or "[]"))]
+        parsed = current if isinstance(current, list) else json.loads(current or "[]")
+        current_state = [int(x) for x in parsed]
     except (ValueError, TypeError):
         current_state = []
     current_state = (current_state + [0] * n)[:n]
 
+    # Pad like the template did; the minimum above guarantees real data first.
     return {
         "pv_power_forecast": (pv + [0] * HORIZON)[:HORIZON],
-        "load_cost_forecast": (load + [1.0] * HORIZON)[:HORIZON],
-        "prod_price_forecast": (prod + [0.5] * HORIZON)[:HORIZON],
+        "load_cost_forecast": (load + [load[-1]] * HORIZON)[:HORIZON],
+        "prod_price_forecast": (prod + [prod[-1]] * HORIZON)[:HORIZON],
         "prediction_horizon": HORIZON,
         "soc_init": round(min(max(soc_pct, 0.0), 100.0) / 100, 4),
         "soc_final": cfg.soc_final,
@@ -178,6 +234,13 @@ def publish_ids(prefix: str, n_deferrable: int) -> dict:
     }
 
 
+def battery_soc(battery_v: float | None) -> float | None:
+    """SOC % from pack voltage, same linear 14S mapping as the HA sensor, rounded."""
+    if battery_v is None or not BATTERY_V_RANGE[0] <= battery_v <= BATTERY_V_RANGE[1]:
+        return None
+    return float(_round(min(max((battery_v - 42.0) / 16.8 * 100, 0.0), 100.0)))
+
+
 # -- EMHASS ------------------------------------------------------------------
 @dataclass
 class Plan:
@@ -185,15 +248,30 @@ class Plan:
     rows: list[dict] = field(default_factory=list)
 
     def row_at(self, now: datetime) -> dict | None:
-        """The plan row whose 15-minute step contains now."""
-        best = None
+        """The plan row for now.
+
+        Normally the row whose step has started. EMHASS may round the plan start
+        up to the nearest step ('nearest'), so a row starting at most half a
+        step in the future is accepted too.
+        """
+        stamped = []
         for r in self.rows:
-            t = _ts(r["timestamp"])
-            if t <= now < t + STEP:
+            try:
+                stamped.append((_ts(r["timestamp"]), r))
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue
+        if not stamped:
+            return None
+        stamped.sort(key=lambda x: x[0])
+        gaps = [b[0] - a[0] for a, b in zip(stamped, stamped[1:]) if b[0] > a[0]]
+        step = min(gaps) if gaps else STEP
+        for t, r in stamped:
+            if t <= now < t + step:
                 return r
-            if t <= now:
-                best = r
-        return None if best is None or now - _ts(best["timestamp"]) > STEP else best
+        t, r = stamped[0]
+        if now < t <= now + step / 2:
+            return r
+        return None
 
 
 class Emhass:
@@ -202,26 +280,34 @@ class Emhass:
         self._s = session or requests.Session()
 
     def optimize(self, payload: dict) -> None:
-        r = self._s.post(f"{self._url}/action/naive-mpc-optim", json=payload, timeout=300)
+        r = self._s.post(f"{self._url}/action/naive-mpc-optim", json=payload, timeout=TIMEOUT)
         r.raise_for_status()
 
     def publish(self, ids: dict) -> None:
-        r = self._s.post(f"{self._url}/action/publish-data", json=ids, timeout=120)
+        r = self._s.post(f"{self._url}/action/publish-data", json=ids, timeout=TIMEOUT)
         r.raise_for_status()
 
-    def plan(self) -> Plan | None:
-        run = self._s.get(f"{self._url}/api/v1/last-run", timeout=30).json()
+    def plan(self, requested_at: datetime) -> Plan | None:
+        """The plan from our own naive-mpc-optim run, or None."""
+        run = self._s.get(f"{self._url}/api/v1/last-run", timeout=(5, 30)).json()
         if run.get("status") != "ok":
             log.warning("EMHASS last run not ok: %s %s", run.get("status"), run.get("error_message"))
             return None
-        body = self._s.get(f"{self._url}/api/v1/plan", timeout=30).json()
+        if run.get("action") not in (None, "naive-mpc-optim"):
+            log.warning("EMHASS last run was %s, not ours", run.get("action"))
+            return None
+        body = self._s.get(f"{self._url}/api/v1/plan", timeout=(5, 30)).json()
         if body.get("status") != "ok" or not body.get("plan"):
             return None
         major = str(body.get("emhass_schema_version") or "0").split(".")[0]
         if major != "1":
             log.error("Unsupported EMHASS plan schema %s", body.get("emhass_schema_version"))
             return None
-        return Plan(generated_at=_ts(body["generated_at"]), rows=body["plan"])
+        generated = _ts(body["generated_at"])
+        if generated < requested_at - timedelta(seconds=60):  # allow some clock skew
+            log.warning("EMHASS plan is from %s, before our request", generated.isoformat())
+            return None
+        return Plan(generated_at=generated, rows=body["plan"])
 
 
 # -- targets -----------------------------------------------------------------
@@ -231,17 +317,26 @@ def _round(x: float) -> int:
 
 
 def targets_from_plan(plan: Plan | None, now: datetime, soc_pct: float | None,
-                      battery_v: float | None, grid_v: float | None) -> Targets | None:
-    """Same rules as the HA template sensors (dev_deye_set_soc / charge_amps / export)."""
-    if plan is None or soc_pct is None or battery_v is None or battery_v <= 0:
+                      battery_v: float | None, grid_v: float | None,
+                      max_age_s: float) -> Targets | None:
+    """Same rules as the old HA template sensors (set_soc / charge_amps / export).
+
+    None means "inputs failed" (controller goes safe after a while); a Targets
+    with only plan_age_s means "no opinion" (nothing is changed, export off).
+    """
+    if soc_pct is None or battery_v is None:
         return None
-    row = plan.row_at(now)
-    if row is None:
+    if plan is None:
         return Targets(plan_age_s=None)
-    p_batt = _float(row.get("P_batt"), 0.0)
-    p_grid = _float(row.get("P_grid"), 0.0)
-    plan_soc = _float(row.get("SOC_opt"), 0.3) * 100
     age = (now - plan.generated_at).total_seconds()
+    row = plan.row_at(now)
+    if row is None or age > 4 * max_age_s:
+        return Targets(plan_age_s=age)
+    p_batt, p_grid, soc_opt = _num(row.get("P_batt")), _num(row.get("P_grid")), _num(row.get("SOC_opt"))
+    if p_batt is None or p_grid is None or soc_opt is None:
+        log.warning("Plan row at %s is missing values", row.get("timestamp"))
+        return Targets(plan_age_s=age)
+    plan_soc = soc_opt * 100
 
     if soc_pct < 30:
         soc = 30

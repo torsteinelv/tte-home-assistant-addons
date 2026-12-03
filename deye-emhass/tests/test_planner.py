@@ -5,115 +5,172 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from app.planner import (
-    Emhass, EmhassConfig, Plan, build_payload, publish_ids, steps_until, targets_from_plan,
+    DeferrableLoad, Emhass, EmhassConfig, InputError, Plan, battery_soc, build_payload,
+    price_series, publish_ids, steps_until, targets_from_plan,
 )
 
 OSLO = ZoneInfo("Europe/Oslo")
 FIX = json.loads((Path(__file__).parent / "fixtures" / "payload_2026-12-03.json").read_text())
+CFG = EmhassConfig(url="x")
+NOW = datetime.fromisoformat(FIX["now"].replace("Z", "+00:00"))  # 13:56 Oslo
 
 
-def test_payload_identical_to_home_assistant_template():
-    """Snapshot of the real HA states and what the HA template sent to EMHASS."""
-    now = datetime.fromisoformat(FIX["now"].replace("Z", "+00:00"))
-    states = FIX["states"]
-    soc = float(states["sensor.deyebattery_percentage"]["state"])
-    got = build_payload(states, EmhassConfig(url="x"), soc, now, now.astimezone(OSLO))
-    assert got == FIX["expected"]
+def payload(states=None, soc=49.0, now=NOW, cfg=CFG):
+    return build_payload(FIX["states"] if states is None else states, cfg, soc, now, OSLO)
 
 
-def test_missing_entities_give_padded_payload():
-    now = datetime(2026, 12, 3, 12, tzinfo=timezone.utc)
-    p = build_payload({}, EmhassConfig(url="x"), 49, now, now.astimezone(OSLO))
-    assert len(p["pv_power_forecast"]) == 96 and p["load_cost_forecast"][0] == 1.0
-    assert p["def_total_hours"] == [0.0, 0.0] and p["def_end_timestep"] == [0, 0]
+def test_matches_home_assistant_template_on_real_snapshot():
+    """FIX['expected'] is what the HA template actually rendered (via /api/template)."""
+    got, exp = payload(), FIX["expected"]
+    for key in exp:
+        if key != "load_cost_forecast":
+            assert got[key] == exp[key], key
+
+
+def test_hourly_prices_change_at_the_right_quarter():
+    # The template expanded the running hour from its start, so the 22:00 price
+    # change landed 45 min late. Now each quarter takes the price that covers it.
+    load = payload()["load_cost_forecast"]
+    first_night = next(i for i, v in enumerate(load) if v == 0.8)
+    assert (NOW.replace(minute=45, second=0) + timedelta(minutes=15 * first_night)
+            ).astimezone(OSLO).hour == 22
+    assert FIX["expected"]["load_cost_forecast"].index(0.8) == first_night + 3
+
+
+def test_price_series_stops_at_missing_values():
+    start = datetime(2026, 12, 3, 12, tzinfo=timezone.utc)
+    e = [{"start": "2026-12-03T12:00:00+00:00", "end": "2026-12-03T13:00:00+00:00", "value": 1.0},
+         {"start": "2026-12-03T13:00:00+00:00", "end": "2026-12-03T14:00:00+00:00", "value": None}]
+    assert price_series(e, start) == [1.0] * 4
+
+
+def test_refuses_to_optimise_on_missing_inputs():
+    with pytest.raises(InputError):
+        payload(states={})
+    st = json.loads(json.dumps(FIX["states"]))
+    st["sensor.solcast_pv_forecast_forecast_today"]["attributes"]["detailedForecast"] = []
+    st["sensor.solcast_pv_forecast_forecast_tomorrow"]["attributes"]["detailedForecast"] = []
+    with pytest.raises(InputError):
+        payload(states=st)
+    st = json.loads(json.dumps(FIX["states"]))
+    st["sensor.def_total_hours_ev"]["state"] = "unavailable"
+    with pytest.raises(InputError):
+        payload(states=st)
 
 
 def test_deferrable_deadline_and_rush():
     now = datetime(2026, 12, 3, 21, tzinfo=timezone.utc)  # 22:00 Oslo -> 08:00 is 10 h away
-    states = {"sensor.def_total_hours_ev": {"state": "3"},
-              "input_boolean.tesla_lad_na": {"state": "off"}}
-    p = build_payload(states, EmhassConfig(url="x"), 50, now, now.astimezone(OSLO))
-    assert p["def_end_timestep"] == [0, 40]
-    states["input_boolean.tesla_lad_na"] = {"state": "on"}
-    p = build_payload(states, EmhassConfig(url="x"), 50, now, now.astimezone(OSLO))
-    assert p["def_end_timestep"] == [0, 16]
-    states["sensor.def_total_hours_ev"] = {"state": "40"}  # longer than the horizon
-    states["input_boolean.tesla_lad_na"] = {"state": "off"}
-    p = build_payload(states, EmhassConfig(url="x"), 50, now, now.astimezone(OSLO))
-    assert p["def_end_timestep"] == [0, 96]
+    st = json.loads(json.dumps(FIX["states"]))
+    st["sensor.def_total_hours_ev"]["state"] = "3"
+    st["input_boolean.tesla_lad_na"]["state"] = "off"
+    assert payload(st, now=NOW)["def_end_timestep"][1] == steps_until(NOW, 8, OSLO)
+    assert steps_until(now, 8, OSLO) == 40
+    st["input_boolean.tesla_lad_na"]["state"] = "on"
+    assert payload(st)["def_end_timestep"] == [0, 16]
+    st["sensor.def_total_hours_ev"]["state"] = "40"
+    st["input_boolean.tesla_lad_na"]["state"] = "off"
+    assert payload(st)["def_end_timestep"] == [0, 96]
 
 
-def test_steps_until_after_midnight_is_not_too_long():
-    t = datetime(2026, 12, 4, 2, 0, tzinfo=OSLO)
-    assert steps_until(t, 8) == 24  # 6 h, the HA template said 30 h here
+def test_configurable_deferrable_loads():
+    cfg = EmhassConfig(url="x", deferrable_loads=(DeferrableLoad("sensor.def_total_hours_ev"),))
+    p = payload(cfg=cfg)
+    assert len(p["def_total_hours"]) == 1 and p["def_current_state"] == [0]
 
 
-def plan_with(rows, age_min=1):
-    now = datetime(2026, 12, 3, 12, 7, tzinfo=timezone.utc)
-    start = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+def test_steps_until_after_midnight_and_dst():
+    assert steps_until(datetime(2026, 12, 4, 2, tzinfo=OSLO), 8, OSLO) == 24
+    # Spring forward 2027-03-28: 22:00 -> 08:00 is 9 real hours
+    assert steps_until(datetime(2027, 3, 27, 22, tzinfo=OSLO), 8, OSLO) == 36
+
+
+def test_battery_soc_plausibility_and_rounding():
+    assert battery_soc(50.23) == 49  # same as sensor.deyebattery_percentage
+    for v in (0, 30, 655.35, None):
+        assert battery_soc(v) is None
+
+
+def plan_with(rows, start_min=0, age_min=1, now_min=7):
+    now = datetime(2026, 12, 3, 12, now_min, tzinfo=timezone.utc)
+    start = datetime(2026, 12, 3, 12, start_min, tzinfo=timezone.utc)
     recs = [{"timestamp": (start + timedelta(minutes=15 * i)).isoformat().replace("+00:00", "Z"), **r}
             for i, r in enumerate(rows)]
     return Plan(generated_at=now - timedelta(minutes=age_min), rows=recs), now
 
 
+def T(plan, now, soc=45, vb=50.0, vg=230):
+    return targets_from_plan(plan, now, soc, vb, vg, 900)
+
+
 def test_targets_charge():
     plan, now = plan_with([{"P_batt": -3000, "P_grid": 4000, "SOC_opt": 0.62}])
-    t = targets_from_plan(plan, now, 45, 50.0, 230)
+    t = T(plan, now)
     assert (t.soc, t.charge_amps, t.export) == (62, 30, False)
 
 
 def test_targets_export_and_rest():
     plan, now = plan_with([{"P_batt": 3800, "P_grid": -3300, "SOC_opt": 0.44}])
-    t = targets_from_plan(plan, now, 49, 50.2, 230)
+    t = T(plan, now, soc=49, vb=50.2)
     assert (t.soc, t.charge_amps, t.export) == (44, 0, True)
     plan, now = plan_with([{"P_batt": 0, "P_grid": 500, "SOC_opt": 0.44}])
-    t = targets_from_plan(plan, now, 49, 50.2, 230)
-    assert (t.soc, t.charge_amps, t.export) == (49, 0, False)
+    assert (T(plan, now, soc=49).soc, T(plan, now, soc=49).export) == (49, False)
 
 
 def test_targets_low_soc_and_grid_down():
     plan, now = plan_with([{"P_batt": 500, "P_grid": 0, "SOC_opt": 0.25}])
-    t = targets_from_plan(plan, now, 25, 48.0, 230)
-    assert (t.soc, t.charge_amps) == (30, 40)
-    t = targets_from_plan(plan, now, 60, 52.0, 0)
-    assert t.charge_amps == 40
+    assert (T(plan, now, soc=25).soc, T(plan, now, soc=25).charge_amps) == (30, 40)
+    assert T(plan, now, soc=60, vg=0).charge_amps == 40
 
 
-def test_targets_no_plan_or_old_row():
-    assert targets_from_plan(None, datetime.now(timezone.utc), 50, 50, 230) is None
-    plan, now = plan_with([{"P_batt": 0, "SOC_opt": 0.5}])
-    t = targets_from_plan(plan, now + timedelta(hours=2), 50, 50, 230)
-    assert t.soc is None and t.charge_amps is None and t.plan_age_s is None
+def test_plan_rounded_to_next_quarter_is_used():
+    # method_ts_round 'nearest': plan made 12:08 starts 12:15
+    plan, now = plan_with([{"P_batt": 3800, "P_grid": -3300, "SOC_opt": 0.44}], start_min=15, now_min=8)
+    assert T(plan, now).export is True
+    plan, now = plan_with([{"P_batt": 3800, "P_grid": -3300, "SOC_opt": 0.44}], start_min=30, now_min=8)
+    assert T(plan, now).soc is None
+
+
+def test_no_plan_old_plan_and_missing_values_mean_no_opinion():
+    assert targets_from_plan(None, datetime.now(timezone.utc), 50, 50, 230, 900).soc is None
+    assert targets_from_plan(None, datetime.now(timezone.utc), None, 50, 230, 900) is None
+    plan, now = plan_with([{"P_batt": 0, "P_grid": 0, "SOC_opt": 0.5}] * 8)
+    assert T(plan, now + timedelta(hours=3)).soc is None  # beyond the plan
+    plan, now = plan_with([{"P_batt": 0, "P_grid": 0, "SOC_opt": 0.5}] * 96, age_min=61)
+    assert T(plan, now).soc is None  # older than 4 x max age
+    plan, now = plan_with([{"P_batt": 3800, "P_grid": -3300, "SOC_opt": None}])
+    t = T(plan, now)
+    assert t.soc is None and not t.export
 
 
 def test_round_half_up_like_jinja():
     plan, now = plan_with([{"P_batt": -2525, "P_grid": 0, "SOC_opt": 0.5}])
-    t = targets_from_plan(plan, now, 45, 50.0, 230)  # 2525/50/2 = 25.25 -> 25
-    assert t.charge_amps == 25
+    assert T(plan, now).charge_amps == 25
     plan, now = plan_with([{"P_batt": -2550, "P_grid": 0, "SOC_opt": 0.5}])
-    assert targets_from_plan(plan, now, 45, 50.0, 230).charge_amps == 26  # 25.5 -> 26
+    assert T(plan, now).charge_amps == 26
 
 
 def test_publish_ids_prefix():
     ids = publish_ids("dev_", 2)
     assert ids["custom_batt_soc_forecast_id"]["entity_id"] == "sensor.dev_soc_batt_forecast"
-    assert [d["entity_id"] for d in ids["custom_deferrable_state_id"]] == [
-        "sensor.dev_p_deferrable0_state", "sensor.dev_p_deferrable1_state"]
+    assert publish_ids("", 1)["custom_batt_forecast_id"]["entity_id"] == "sensor.p_batt_forecast"
 
 
 class FakeEmhass(BaseHTTPRequestHandler):
     calls = []
-    last_run = {"status": "ok"}
+    last_run = {"status": "ok", "action": "naive-mpc-optim"}
     plan = {"status": "ok", "generated_at": "2026-12-03T12:06:00Z", "emhass_schema_version": "1.0",
-            "plan": [{"timestamp": "2026-12-03T12:00:00Z", "P_batt": 1, "SOC_opt": 0.5}]}
+            "plan": [{"timestamp": "2026-12-03T12:00:00Z", "P_batt": 1, "P_grid": 0, "SOC_opt": 0.5}]}
+    fail_publish = False
 
     def log_message(self, *a):
         pass
 
-    def _send(self, body):
+    def _send(self, body, code=200):
         data = json.dumps(body).encode()
-        self.send_response(200)
+        self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -122,23 +179,73 @@ class FakeEmhass(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0))
         FakeEmhass.calls.append((self.path, json.loads(self.rfile.read(n) or b"{}")))
+        if self.path.endswith("publish-data") and FakeEmhass.fail_publish:
+            return self._send("no", 500)
         self._send("ok")
 
     def do_GET(self):
         self._send(FakeEmhass.last_run if self.path.endswith("last-run") else FakeEmhass.plan)
 
 
-def test_emhass_client_roundtrip():
+@pytest.fixture
+def server():
     srv = HTTPServer(("127.0.0.1", 0), FakeEmhass)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    em = Emhass(f"http://127.0.0.1:{srv.server_port}")
-    em.optimize({"a": 1})
-    em.publish(publish_ids("dev_", 2))
-    plan = em.plan()
-    assert plan and len(plan.rows) == 1 and FakeEmhass.calls[0] == ("/action/naive-mpc-optim", {"a": 1})
-    FakeEmhass.last_run = {"status": "infeasible"}
-    assert em.plan() is None
-    FakeEmhass.last_run = {"status": "ok"}
-    FakeEmhass.plan = {**FakeEmhass.plan, "emhass_schema_version": "2.0"}
-    assert em.plan() is None
+    FakeEmhass.calls = []
+    yield f"http://127.0.0.1:{srv.server_port}"
     srv.shutdown()
+
+
+def test_emhass_client(server):
+    em = Emhass(server)
+    asked = datetime(2026, 12, 3, 12, 5, tzinfo=timezone.utc)
+    em.optimize({"a": 1})
+    assert FakeEmhass.calls[0] == ("/action/naive-mpc-optim", {"a": 1})
+    assert em.plan(asked) is not None
+    assert em.plan(asked + timedelta(minutes=10)) is None  # plan older than our request
+    FakeEmhass.last_run = {"status": "ok", "action": "dayahead-optim"}
+    assert em.plan(asked) is None  # someone else's run
+    FakeEmhass.last_run = {"status": "infeasible", "action": "naive-mpc-optim"}
+    assert em.plan(asked) is None
+    FakeEmhass.last_run = {"status": "ok", "action": "naive-mpc-optim"}
+    FakeEmhass.plan = {**FakeEmhass.plan, "emhass_schema_version": "2.0"}
+    assert em.plan(asked) is None
+    FakeEmhass.plan = {**FakeEmhass.plan, "emhass_schema_version": "1.0"}
+
+
+class FakeHA:
+    def __init__(self, states, tz="Europe/Oslo"):
+        self.states, self.tz = states, tz
+
+    def state(self, e):
+        return self.states.get(e)
+
+    def config(self):
+        if self.tz is None:
+            raise OSError("not up")
+        return {"time_zone": self.tz}
+
+
+def test_worker_keeps_plan_when_publish_fails_and_waits_for_tz(server, monkeypatch):
+    from app import main
+    plan_time = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    FakeEmhass.plan = {**FakeEmhass.plan, "generated_at": plan_time}
+    FakeEmhass.fail_publish = True
+    cfg = EmhassConfig(url=server, publish_prefix="dev_")
+    monkeypatch.setattr("app.planner.floor_step", lambda now: NOW.replace(minute=45, second=0))
+    import app.planner as pl
+    real_build = pl.build_payload
+    monkeypatch.setattr(main, "build_payload", lambda st, c, soc, now, tz: real_build(st, c, soc, NOW, tz))
+    w = main.PlanWorker(cfg, Emhass(server), FakeHA(FIX["states"], tz=None), lambda: (50.2, 49.0, 230))
+    assert w.refresh() is False and w.plan is None  # no time zone yet: don't guess
+    w._ha.tz = "Europe/Oslo"
+    assert w.refresh() is True and w.plan is not None
+    assert [c[0] for c in FakeEmhass.calls] == ["/action/naive-mpc-optim", "/action/publish-data"]
+    FakeEmhass.fail_publish = False
+
+
+def test_worker_skips_on_implausible_voltage(server):
+    from app import main
+    w = main.PlanWorker(EmhassConfig(url=server), Emhass(server), FakeHA(FIX["states"]),
+                        lambda: (655.35, None, 230))
+    assert w.refresh() is False and FakeEmhass.calls == []
