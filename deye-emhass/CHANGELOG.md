@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.0.1
+
+- Standard `plan_entity` er nå `sensor.soc_batt_forecast`. `sensor.optim_status`
+  står ofte uendret, og Home Assistant oppdaterer da ikke tidsstempelet, så
+  planen så alltid gammel ut og salg ble nektet.
+
 ## 2.0.0
 
 - Ny add-on (`deye-emhass`), etterfølger til `deye-solarmanpy` 1.x.

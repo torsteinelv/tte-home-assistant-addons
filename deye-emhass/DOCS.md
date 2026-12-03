@@ -65,7 +65,7 @@ Sikringer:
 | `control.soc_entity` | `input_text.emhass_deye_set_soc` | Ønsket SOC i % |
 | `control.charge_amps_entity` | `input_text.emhass_deye_charge_amps` | Ønsket ladestrøm i A |
 | `control.export_entity` | | Entitet som er `on` når planen vil selge |
-| `control.plan_entity` | `sensor.optim_status` | Hjerteslag fra EMHASS |
+| `control.plan_entity` | `sensor.soc_batt_forecast` | Hjerteslag fra EMHASS. Må være en sensor som får nytt tidsstempel ved hver publisering; `optim_status` står ofte uendret på «Optimal» og ser da gammel ut |
 | `control.plan_max_age_minutes` | 15 | |
 | `dump_registers` | | Bare lesing, f.eks. `140-180,244-285`, logges ved oppstart |
 
