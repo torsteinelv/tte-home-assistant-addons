@@ -145,6 +145,7 @@ def test_targets_export_and_rest():
 def test_targets_low_soc_and_grid_down():
     plan, now = plan_with([{"P_batt": 500, "P_grid": 0, "SOC_opt": 0.25}])
     assert (T(plan, now, soc=25).soc, T(plan, now, soc=25).charge_amps) == (30, 40)
+    plan, now = plan_with([{"P_batt": 0, "P_grid": 900, "SOC_opt": 0.6}])
     assert T(plan, now, soc=60, vg=0).charge_amps == 40
 
 
@@ -169,9 +170,9 @@ def test_no_plan_old_plan_and_missing_values_mean_no_opinion():
 
 
 def test_round_half_up_like_jinja():
-    plan, now = plan_with([{"P_batt": -2525, "P_grid": 0, "SOC_opt": 0.5}])
+    plan, now = plan_with([{"P_batt": -2525, "P_grid": 3000, "SOC_opt": 0.5}])
     assert T(plan, now).charge_amps == 25
-    plan, now = plan_with([{"P_batt": -2550, "P_grid": 0, "SOC_opt": 0.5}])
+    plan, now = plan_with([{"P_batt": -2550, "P_grid": 3000, "SOC_opt": 0.5}])
     assert T(plan, now).charge_amps == 26
 
 
@@ -272,3 +273,44 @@ def test_worker_skips_on_implausible_voltage(server):
     w = main.PlanWorker(EmhassConfig(url=server), Emhass(server), FakeHA(FIX["states"]),
                         lambda: (655.35, None, 230))
     assert w.refresh() is False and FakeEmhass.calls == []
+
+
+def test_not_buying_means_self_use_with_full_charge_current():
+    # sun charging, idle, covering the load, and solar export without battery
+    for p_batt, p_grid in ((-2500, 40), (0, 0), (1500, 0), (0, -2000), (-1000, -800)):
+        plan, now = plan_with([{"P_batt": p_batt, "P_grid": p_grid, "SOC_opt": 0.8}])
+        t = T(plan, now, soc=60)
+        # 40 A so PV can charge (register 210 limits PV charging too)
+        assert (t.soc, t.charge_amps, t.export) == (30, 40, False), (p_batt, p_grid)
+    plan, now = plan_with([{"P_batt": 0, "P_grid": 0, "SOC_opt": 0.8}])
+    assert targets_from_plan(plan, now, 60, 50, 230, 900, max_amps=20).charge_amps == 20
+
+
+def test_hold_only_when_buying_from_grid():
+    plan, now = plan_with([{"P_batt": 0, "P_grid": 1500, "SOC_opt": 0.6}])
+    assert T(plan, now, soc=60).soc == 60  # winter: save the battery for later
+    plan, now = plan_with([{"P_batt": 800, "P_grid": 1500, "SOC_opt": 0.55}])
+    t = T(plan, now, soc=60)
+    assert (t.soc, t.charge_amps) == (55, 0)  # discharging part of the load
+
+
+
+def test_sun_charging_while_buying_a_little_is_self_use():
+    # PV 5 kW, house 1.5 kW + car 3.8 kW: no PV left over, so charging is from the grid
+    row = {"P_batt": -2000, "P_grid": 300, "SOC_opt": 0.7, "P_PV": 5000, "P_Load": 1500,
+           "P_deferrable0": 0, "P_deferrable1": 3800}
+    plan, now = plan_with([row])
+    t = T(plan, now, soc=50)
+    assert (t.soc, t.charge_amps) == (70, 20)  # no surplus: all 2 kW from grid, target raised
+    row = {"P_batt": -2000, "P_grid": 300, "SOC_opt": 0.7, "P_PV": 5000, "P_Load": 1500}
+    plan, now = plan_with([row])
+    t = T(plan, now, soc=50)
+    assert (t.soc, t.charge_amps) == (30, 40)  # 3.5 kW surplus covers the 2 kW: sun
+
+
+def test_grid_charge_needs_pv_and_load_columns_else_counts_as_grid():
+    from app.planner import grid_charge_w
+    assert grid_charge_w({}, -1500) == 1500
+    assert grid_charge_w({"P_PV": 3000, "P_Load": 500}, -1500) == 0
+    assert grid_charge_w({"P_PV": 1000, "P_Load": 500}, -1500) == 1000
+    assert grid_charge_w({"P_PV": 3000, "P_Load": 500}, 800) == 0

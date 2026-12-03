@@ -34,6 +34,7 @@ MIN_PRICE_STEPS = 16  # refuse to optimise with less than 4 h of real prices
 BATTERY_V_RANGE = (38.0, 59.5)  # 14S: 2.7-4.25 V per cell; below 42 V counts as 0 %
 MIN_PV_STEPS = 8  # 4 h of future PV forecast
 TIMEOUT = (5, 180)  # connect, read
+GRID_IDLE_W = 100  # plan grid import up to this counts as "not buying"
 
 
 class InputError(ValueError):
@@ -328,10 +329,26 @@ def _round(x: float) -> int:
     return int(math.floor(x + 0.5))
 
 
+def grid_charge_w(row: dict, p_batt: float) -> float:
+    """How much of the planned battery charging comes from the grid (W).
+
+    Charging minus the PV left over after the load (incl. deferrable loads).
+    Without PV/load columns in the plan, all charging counts as from the grid.
+    """
+    if p_batt >= 0:
+        return 0.0
+    pv, load = _num(row.get("P_PV")), _num(row.get("P_Load"))
+    if pv is None or load is None:
+        return -p_batt
+    deferrable = sum(_num(v) or 0.0 for k, v in row.items() if str(k).startswith("P_deferrable"))
+    surplus = max(0.0, pv - load - deferrable)
+    return max(0.0, -p_batt - surplus)
+
+
 def targets_from_plan(plan: Plan | None, now: datetime, soc_pct: float | None,
                       battery_v: float | None, grid_v: float | None,
-                      max_age_s: float) -> Targets | None:
-    """Same rules as the old HA template sensors (set_soc / charge_amps / export).
+                      max_age_s: float, max_amps: int = 40) -> Targets | None:
+    """Turn the plan row for now into targets (rules below and in DOCS.md).
 
     None means "inputs failed" (controller goes safe after a while); a Targets
     with only plan_age_s means "no opinion" (nothing is changed, export off).
@@ -352,26 +369,36 @@ def targets_from_plan(plan: Plan | None, now: datetime, soc_pct: float | None,
         log.warning("Plan row at %s is missing values", row.get("timestamp"))
         return Targets(plan_age_s=age)
     plan_soc = soc_opt * 100
+    not_buying = p_grid <= GRID_IDLE_W
+    grid_charge = grid_charge_w(row, p_batt)
 
-    if soc_pct < 30:
-        soc = 30
-    elif p_batt < -10:
+    # Rules, first match wins (see DOCS.md):
+    if soc_pct < 30:                              # rescue
+        soc, amps, export = 30, max_amps, False
+    elif p_batt > 100 and p_grid < -100:          # selling from the battery
+        soc, amps, export = max(plan_soc, 30), 0, True
+    elif not_buying:                              # self use: the inverter balances itself
+        # Zero export covers the load from the battery and charges from PV. The
+        # charge current (register 210) limits PV charging too, so it is set to
+        # the maximum; with the target at 30 % there is no charging from the grid.
+        soc, amps, export = 30, max_amps, False
+    elif p_batt < -10 and grid_charge <= GRID_IDLE_W:
+        # Charging from the sun while the house buys a little: same as self use,
+        # a higher target would make the inverter top up from the grid.
+        soc, amps, export = 30, max_amps, False
+    elif p_batt < -10:                            # buying power to charge the battery
         soc = max(plan_soc, soc_pct, 30)
-    elif p_batt <= 10:
-        soc = max(soc_pct, 30)
-    else:
-        soc = max(plan_soc, 30)
-
-    if (grid_v is not None and grid_v < 50) or soc_pct < 30:
-        amps = 40
-    elif p_batt < -10:
-        amps = min(abs(p_batt) / battery_v / 2, 40)  # two inverters in parallel
-    else:
-        amps = 0
+        amps, export = min(abs(p_batt) / battery_v / 2, max_amps), False  # two inverters
+    elif p_batt > 10:                             # battery helps while still buying
+        soc, amps, export = max(plan_soc, 30), 0, False
+    else:                                         # hold the battery for later
+        soc, amps, export = max(soc_pct, 30), 0, False
+    if grid_v is not None and grid_v < 50:        # grid down: charge what we can
+        amps = max_amps
 
     return Targets(
         soc=float(_round(soc)),
         charge_amps=float(_round(amps)),
-        export=p_batt > 100 and p_grid < -100,
+        export=export,
         plan_age_s=age,
     )

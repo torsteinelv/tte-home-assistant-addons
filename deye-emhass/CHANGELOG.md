@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.2.1
+
+- Sollading regnes ut fra planen (sol minus forbruk): når batteriet lader fra
+  sola mens huset kjøper litt, heves ikke målet, så inverteren ikke begynner
+  å lade fra nettet.
+
+## 2.2.0
+
+- Nye regler for `source: emhass`: når planen ikke kjøper strøm, settes målet
+  til 30 % og ladestrømmen til maks, så inverteren balanserer selv (dekker
+  forbruket fra batteriet og lader med sol). Batteriet låses bare når planen
+  kjøper strøm og vil spare det til senere.
+- Ladestrømmen er aldri 0 når sola kan lade: register 210 begrenser også
+  lading fra sol, og 0 A ved «hvile» (som i HA-automasjonen) blokkerte det.
+
 ## 2.1.0
 
 - Ny kilde `control.source: emhass`: add-on-en kjører EMHASS-optimeringen selv
