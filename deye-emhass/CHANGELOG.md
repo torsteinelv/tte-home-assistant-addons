@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.2.2
+
+- En manglende `soc_entity`/`charge_amps_entity`/`export_entity`/`plan_entity`
+  betyr «ikke i bruk», ikke en innebygd standard. Et skjema som dropper tomme
+  felt kan dermed ikke skru på styring av SOC og ladestrøm. Inngangene logges
+  ved oppstart.
+- Salg av (244 -> 2) sjekkes hver runde med en fersk lesing, uten rate limit,
+  tak eller back-off, og prøves på nytt med ny tilkobling, også ved stopp.
+- Ved salg settes SOC-gulvet (262) før 244 -> 0; salg nektes hvis SOC-målet
+  ikke er lovlig.
+- Ved feil-lås sjekkes salg av hvert 5. minutt i stedet for hvert minutt.
+- Rettet: sensorpublisering krasjet (manglende variabler etter omskriving).
+
 ## 2.2.1
 
 - Sollading regnes ut fra planen (sol minus forbruk): når batteriet lader fra

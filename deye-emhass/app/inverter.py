@@ -110,6 +110,17 @@ class Inverter:
         if result != 1:
             raise InverterError(f"{self.name}: write to {register} returned {result}")
 
+    def reset(self) -> None:
+        """Drop the connection and any back-off, so the next call reconnects now."""
+        with self._lock:
+            if self._client is not None:
+                try:
+                    self._client.disconnect()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._client = None
+            self._backoff_until = 0.0
+
     def close(self) -> None:
         with self._lock:
             if self._client is not None:
