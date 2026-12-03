@@ -1,6 +1,6 @@
 name: "deye-solarmanpy"
 description: "Addon to control deye inverters"
-version: "1.0.10"
+version: "1.0.11"
 slug: "deye-solarmanpy"
 init: false
 arch:
@@ -22,3 +22,5 @@ schema:
   max_bat_charge_amps: "float(1,200)?"
   min_bat_soc: "float(1,100)?"
   max_bat_soc: "float(1,100)?"
+  # Read-only: holding registers to log once at startup, e.g. "142-150,210-211,244-283"
+  dump_registers: "str?"
