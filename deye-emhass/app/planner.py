@@ -329,6 +329,22 @@ def _round(x: float) -> int:
     return int(math.floor(x + 0.5))
 
 
+def grid_charge_w(row: dict, p_batt: float) -> float:
+    """How much of the planned battery charging comes from the grid (W).
+
+    Charging minus the PV left over after the load (incl. deferrable loads).
+    Without PV/load columns in the plan, all charging counts as from the grid.
+    """
+    if p_batt >= 0:
+        return 0.0
+    pv, load = _num(row.get("P_PV")), _num(row.get("P_Load"))
+    if pv is None or load is None:
+        return -p_batt
+    deferrable = sum(_num(v) or 0.0 for k, v in row.items() if str(k).startswith("P_deferrable"))
+    surplus = max(0.0, pv - load - deferrable)
+    return max(0.0, -p_batt - surplus)
+
+
 def targets_from_plan(plan: Plan | None, now: datetime, soc_pct: float | None,
                       battery_v: float | None, grid_v: float | None,
                       max_age_s: float, max_amps: int = 40) -> Targets | None:
@@ -354,6 +370,7 @@ def targets_from_plan(plan: Plan | None, now: datetime, soc_pct: float | None,
         return Targets(plan_age_s=age)
     plan_soc = soc_opt * 100
     not_buying = p_grid <= GRID_IDLE_W
+    grid_charge = grid_charge_w(row, p_batt)
 
     # Rules, first match wins (see DOCS.md):
     if soc_pct < 30:                              # rescue
@@ -364,6 +381,10 @@ def targets_from_plan(plan: Plan | None, now: datetime, soc_pct: float | None,
         # Zero export covers the load from the battery and charges from PV. The
         # charge current (register 210) limits PV charging too, so it is set to
         # the maximum; with the target at 30 % there is no charging from the grid.
+        soc, amps, export = 30, max_amps, False
+    elif p_batt < -10 and grid_charge <= GRID_IDLE_W:
+        # Charging from the sun while the house buys a little: same as self use,
+        # a higher target would make the inverter top up from the grid.
         soc, amps, export = 30, max_amps, False
     elif p_batt < -10:                            # buying power to charge the battery
         soc = max(plan_soc, soc_pct, 30)

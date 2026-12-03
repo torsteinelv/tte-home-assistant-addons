@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.2.1
+
+- Sollading regnes ut fra planen (sol minus forbruk): når batteriet lader fra
+  sola mens huset kjøper litt, heves ikke målet, så inverteren ikke begynner
+  å lade fra nettet.
+
 ## 2.2.0
 
 - Nye regler for `source: emhass`: når planen ikke kjøper strøm, settes målet

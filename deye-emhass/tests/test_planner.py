@@ -292,3 +292,25 @@ def test_hold_only_when_buying_from_grid():
     plan, now = plan_with([{"P_batt": 800, "P_grid": 1500, "SOC_opt": 0.55}])
     t = T(plan, now, soc=60)
     assert (t.soc, t.charge_amps) == (55, 0)  # discharging part of the load
+
+
+
+def test_sun_charging_while_buying_a_little_is_self_use():
+    # PV 5 kW, house 1.5 kW + car 3.8 kW: no PV left over, so charging is from the grid
+    row = {"P_batt": -2000, "P_grid": 300, "SOC_opt": 0.7, "P_PV": 5000, "P_Load": 1500,
+           "P_deferrable0": 0, "P_deferrable1": 3800}
+    plan, now = plan_with([row])
+    t = T(plan, now, soc=50)
+    assert (t.soc, t.charge_amps) == (70, 20)  # no surplus: all 2 kW from grid, target raised
+    row = {"P_batt": -2000, "P_grid": 300, "SOC_opt": 0.7, "P_PV": 5000, "P_Load": 1500}
+    plan, now = plan_with([row])
+    t = T(plan, now, soc=50)
+    assert (t.soc, t.charge_amps) == (30, 40)  # 3.5 kW surplus covers the 2 kW: sun
+
+
+def test_grid_charge_needs_pv_and_load_columns_else_counts_as_grid():
+    from app.planner import grid_charge_w
+    assert grid_charge_w({}, -1500) == 1500
+    assert grid_charge_w({"P_PV": 3000, "P_Load": 500}, -1500) == 0
+    assert grid_charge_w({"P_PV": 1000, "P_Load": 500}, -1500) == 1000
+    assert grid_charge_w({"P_PV": 3000, "P_Load": 500}, 800) == 0

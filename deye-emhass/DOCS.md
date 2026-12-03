@@ -87,7 +87,8 @@ Slik går det:
    | SOC under 30 % | 30 % | maks | nei |
    | batteri ut, nett ut (selger) | planens | 0 | ja |
    | nett kjøper ikke (≤ 100 W) | 30 % | maks | nei |
-   | batteri lader, nett kjøper | max(planens, nå) | effekt / spenning / 2 | nei |
+   | batteri lader fra sol, nett kjøper litt | 30 % | maks | nei |
+   | batteri lader fra nettet | max(planens, nå) | effekt / spenning / 2 | nei |
    | batteri ut, nett kjøper | planens | 0 | nei |
    | batteri hviler, nett kjøper | nåværende (låst) | 0 | nei |
 
@@ -97,7 +98,13 @@ Slik går det:
    fra sol, så den står på maks her; med målet på 30 % lades det ikke fra
    nettet. EMHASS griper bare inn for å lade fra nettet i billige timer, selge
    i dyre timer, eller spare batteriet når det kjøpes strøm (vinter). Faller
-   nettet ut, lades det med maks strøm. Dette er reglene fra den gamle
+   nettet ut, lades det med maks strøm.
+
+   Hvor mye av ladingen som kommer fra nettet regnes ut fra planen: lading
+   minus solstrøm til overs etter forbruk og utsatte laster (`P_PV`,
+   `P_Load`, `P_deferrable*`). Er det under 100 W, regnes det som sollading,
+   og målet heves ikke (et høyere mål ville fått inverteren til å fylle på
+   fra nettet). Dette er reglene fra den gamle
    Node-RED-flyten («Oppdater status») kombinert med automasjonen «EMHASS: Styr
    Deye Inverter».
 
