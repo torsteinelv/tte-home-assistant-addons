@@ -13,7 +13,6 @@ arch:
   - armhf
   - armv7
   - i386
-hassio_role: default
 homeassistant_api: true
 hassio_api: true
 
