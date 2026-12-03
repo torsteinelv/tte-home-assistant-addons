@@ -118,7 +118,10 @@ class Controller:
     def apply(self, targets: Targets | None) -> None:
         """Bring the inverter towards targets. targets=None means inputs failed."""
         if self.fault:
-            self.stop_export("control fault")  # retried until confirmed
+            # Keep making sure export is off, but don't hammer the inverter.
+            if self._clock() >= self._next_try.get(-1, 0):
+                self._next_try[-1] = self._clock() + 300
+                self.stop_export("control fault")
             return
         now = self._clock()
         if targets is None:
@@ -126,7 +129,11 @@ class Controller:
                 self.stop_export("Home Assistant inputs unavailable")
             return
         self._last_inputs_ok = now
-        for step in (self._apply_work_mode, self._apply_soc, self._apply_amps):
+        # Selling: set the SOC floor first, then switch to export. Otherwise stop
+        # export first.
+        steps = (self._apply_soc, self._apply_work_mode, self._apply_amps) if targets.export \
+            else (self._apply_work_mode, self._apply_soc, self._apply_amps)
+        for step in steps:
             try:
                 step(targets)
             except Postponed:
@@ -138,20 +145,33 @@ class Controller:
                 # Communication problem: nothing confirmed, try again next cycle.
                 log.warning("Control step skipped: %s", err)
 
-    def stop_export(self, reason: str) -> None:
-        """Make sure the inverter is not selling from the battery."""
+    def stop_export(self, reason: str, attempts: int = 3) -> bool:
+        """Make sure the inverter is not selling from the battery.
+
+        Always reads the register (something else may have changed it), retries
+        with a fresh connection, and is not subject to rate limits or caps.
+        Returns True when 244 is confirmed at zero export.
+        """
         if not self.limits.allow_export_mode or self.dry_run:
-            return
-        if self._applied.get(REG_WORK_MODE) == WORK_MODE_ZERO_EXPORT:
-            return
-        log.warning("Switching off export mode: %s", reason)
-        try:
-            if self.inv.read_one(REG_WORK_MODE) != WORK_MODE_ZERO_EXPORT:
+            return False
+        for attempt in range(attempts):
+            try:
+                if self.inv.read_one(REG_WORK_MODE) == WORK_MODE_ZERO_EXPORT:
+                    self._applied[REG_WORK_MODE] = WORK_MODE_ZERO_EXPORT
+                    return True
+                log.warning("Switching off export mode: %s", reason)
                 self.inv.write_one(REG_WORK_MODE, WORK_MODE_ZERO_EXPORT)
-            if self._read_until(REG_WORK_MODE, WORK_MODE_ZERO_EXPORT) is True:
-                self._applied[REG_WORK_MODE] = WORK_MODE_ZERO_EXPORT
-        except InverterError as err:
-            log.error("Could not switch off export mode: %s", err)
+                if self._read_until(REG_WORK_MODE, WORK_MODE_ZERO_EXPORT) is True:
+                    self._applied[REG_WORK_MODE] = WORK_MODE_ZERO_EXPORT
+                    self.last_action = "244=2"
+                    return True
+            except InverterError as err:
+                log.error("Could not switch off export mode (try %s): %s", attempt + 1, err)
+            reset = getattr(self.inv, "reset", None)
+            if reset:
+                reset()
+            time.sleep(1)
+        return False
 
     # -- steps --------------------------------------------------------------
     def _apply_work_mode(self, t: Targets) -> None:
@@ -162,13 +182,23 @@ class Controller:
         if export and (age is None or not -60 <= age <= self.limits.plan_max_age_s):
             log.warning("Export requested but plan heartbeat is stale (%s s)", age)
             export = False
-        self._set(REG_WORK_MODE, WORK_MODE_EXPORT if export else WORK_MODE_ZERO_EXPORT)
+        if export and t.soc is not None and not self._soc_ok(t.soc):
+            log.warning("Export requested but SOC target %s is not allowed, not selling", t.soc)
+            export = False
+        if not export:
+            # Safe direction: checked every cycle, no rate limit, cap or back-off.
+            if self.dry_run:
+                self._set(REG_WORK_MODE, WORK_MODE_ZERO_EXPORT)
+            elif not self.stop_export("plan does not sell", attempts=1):
+                log.warning("Export mode not confirmed off yet, retrying next cycle")
+            return
+        self._set(REG_WORK_MODE, WORK_MODE_EXPORT)
 
     def _apply_soc(self, t: Targets) -> None:
         soc = t.soc
         if soc is None:
             return
-        if not (math.isfinite(soc) and self.limits.min_soc <= round(soc) <= self.limits.max_soc):
+        if not self._soc_ok(soc):
             log.warning("Ignoring SOC target %s (allowed %s-%s)", soc,
                         self.limits.min_soc, self.limits.max_soc)
             return
@@ -185,6 +215,9 @@ class Controller:
             return
         self._bad_settings = 0
         self._set(REG_TOU1_VOLTAGE, min(max(volt, floor), ceiling))
+
+    def _soc_ok(self, soc: float) -> bool:
+        return math.isfinite(soc) and self.limits.min_soc <= round(soc) <= self.limits.max_soc
 
     def _apply_amps(self, t: Targets) -> None:
         amps = t.charge_amps

@@ -313,3 +313,62 @@ def test_stop_export_retried_while_faulted():
     clock.t += 61
     con.apply(Targets(soc=60))
     assert inv.regs[244] == 2
+
+
+def test_off_direction_is_checked_every_cycle_and_not_rate_limited():
+    inv = FakeInverter()
+    con, clock = ctl(inv, allow_export_mode=True)
+    con.apply(Targets(export=True, plan_age_s=5))
+    assert inv.regs[244] == 0
+    clock.t += 1  # well within the 60 s rate limit
+    con.apply(Targets(export=False, plan_age_s=5))
+    assert inv.regs[244] == 2
+    inv.regs[244] = 0  # changed elsewhere (panel, old add-on)
+    clock.t += 1
+    con.apply(Targets(export=False, plan_age_s=5))
+    assert inv.regs[244] == 2
+
+
+def test_stop_export_retries_with_fresh_connection():
+    inv = FakeInverter({244: 0})
+    fails = {"n": 2}
+    resets = []
+    real_read = inv.read
+
+    def read(a, b):
+        if fails["n"]:
+            fails["n"] -= 1
+            raise InverterError("Connection already closed")
+        return real_read(a, b)
+    inv.read = read
+    inv.reset = lambda: resets.append(1)
+    con, _ = ctl(inv, allow_export_mode=True)
+    assert con.stop_export("stopping") is True
+    assert inv.regs[244] == 2 and len(resets) == 2
+
+
+def test_export_refused_when_soc_target_not_allowed():
+    inv = FakeInverter()
+    con, _ = ctl(inv, allow_export_mode=True)
+    con.apply(Targets(export=True, soc=95, plan_age_s=5))
+    assert inv.regs[244] == 2
+
+
+def test_selling_sets_soc_floor_before_export():
+    inv = FakeInverter()
+    con, _ = ctl(inv, allow_export_mode=True)
+    con.apply(Targets(export=True, soc=60, plan_age_s=5))
+    assert [r for r, _ in inv.writes] == [262, 244]
+
+
+def test_fault_keeps_export_off_without_hammering():
+    inv = FakeInverter({244: 0}, corrupt={262: 4900})
+    con, clock = ctl(inv, allow_export_mode=True)
+    con._applied[244] = 0
+    con.apply(Targets(soc=60))
+    assert con.fault and inv.regs[244] == 2
+    n = len(inv.writes)
+    for _ in range(10):
+        clock.t += 60
+        con.apply(Targets(soc=60))
+    assert len(inv.writes) == n

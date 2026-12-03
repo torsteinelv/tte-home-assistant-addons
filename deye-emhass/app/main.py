@@ -236,12 +236,19 @@ def main() -> int:
         log.info("Control on %s, dry_run=%s, export mode %s", master.name,
                  controller.dry_run, "allowed" if limits.allow_export_mode else "off")
     entities = {
-        "soc": ctrl.get("soc_entity", "input_text.emhass_deye_set_soc"),
-        "charge_amps": ctrl.get("charge_amps_entity", "input_text.emhass_deye_charge_amps"),
-        "export": ctrl.get("export_entity", ""),
-        "plan": ctrl.get("plan_entity", "sensor.soc_batt_forecast"),
+        # A missing or empty key means "not used" (never a built-in default), so a
+        # form that drops empty fields can not switch on SOC or current control.
+        "soc": ctrl.get("soc_entity") or "",
+        "charge_amps": ctrl.get("charge_amps_entity") or "",
+        "export": ctrl.get("export_entity") or "",
+        "plan": ctrl.get("plan_entity") or "",
     }
+    if controller and ctrl.get("source", "home_assistant") == "home_assistant":
+        log.info("Inputs: soc=%s charge_amps=%s export=%s plan=%s",
+                 *(entities[k] or "-" for k in ("soc", "charge_amps", "export", "plan")))
     ha = HomeAssistant(token)
+    sensor_filter = SensorFilter(rmap)
+    misses = {inv.name: 0 for inv in inverters}
 
     # Source "emhass": the add-on runs the optimisation itself (no HA automations).
     source = ctrl.get("source", "home_assistant")
