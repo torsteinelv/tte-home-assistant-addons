@@ -118,6 +118,7 @@ class Controller:
     def apply(self, targets: Targets | None) -> None:
         """Bring the inverter towards targets. targets=None means inputs failed."""
         if self.fault:
+            self.stop_export("control fault")  # retried until confirmed
             return
         now = self._clock()
         if targets is None:
@@ -147,7 +148,7 @@ class Controller:
         try:
             if self.inv.read_one(REG_WORK_MODE) != WORK_MODE_ZERO_EXPORT:
                 self.inv.write_one(REG_WORK_MODE, WORK_MODE_ZERO_EXPORT)
-            if self._read_until(REG_WORK_MODE, WORK_MODE_ZERO_EXPORT):
+            if self._read_until(REG_WORK_MODE, WORK_MODE_ZERO_EXPORT) is True:
                 self._applied[REG_WORK_MODE] = WORK_MODE_ZERO_EXPORT
         except InverterError as err:
             log.error("Could not switch off export mode: %s", err)
@@ -207,7 +208,7 @@ class Controller:
             raise Postponed
         current = self.inv.read_one(reg)
         if current == value:
-            self._applied[reg] = value
+            self._ok(reg, value)
             return
         while self._writes and now - self._writes[0] > 3600:
             self._writes.popleft()
@@ -230,10 +231,15 @@ class Controller:
             self._next_try[reg] = now + min(3600, MIN_SECONDS_BETWEEN_WRITES * 2 ** fails)
             log.warning("Write %s=%s failed (%s in a row): %s", reg, value, fails, err)
             # The frame may still have arrived; the read below settles it.
-            if self._read_until(reg, value):
+            if self._read_until(reg, value) is True:
                 self._ok(reg, value)
             return
-        if not self._read_until(reg, value):
+        result = self._read_until(reg, value)
+        if result is None:
+            # Could not read at all: verify next cycle (target is not marked applied).
+            log.warning("Could not read back %s, will verify next cycle", reg)
+            return
+        if result is False:
             raise ControlFault(f"read back of {reg} does not match {value}")
         self._ok(reg, value)
 
@@ -242,18 +248,22 @@ class Controller:
         self._applied[reg] = value
         self.last_action = f"{reg}={value}"
 
-    def _read_until(self, reg: int, value: int) -> bool:
+    def _read_until(self, reg: int, value: int) -> bool | None:
+        """True: matches. False: read fine but different every time. None: no read worked."""
+        seen_other = False
         for _ in range(READBACK_TRIES):
             try:
                 if self.inv.read_one(reg) == value:
                     return True
+                seen_other = True
             except InverterError as err:
                 log.warning("Read back of %s failed: %s", reg, err)
             time.sleep(0.5)
-        return False
+        return False if seen_other else None
 
     def _latch(self, reason: str) -> None:
         self.fault = reason
         log.error("CONTROL FAULT, writes disabled until restart: %s", reason)
         self._notify(f"Deye-styringen er stoppet: {reason}. Start add-on på nytt etter sjekk.")
+        self._applied.pop(REG_WORK_MODE, None)  # force a real check of 244
         self.stop_export("control fault")

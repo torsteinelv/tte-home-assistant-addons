@@ -1,2 +1,5 @@
 #!/usr/bin/with-contenv bashio
-cd / && exec python3 -m app.main
+
+export SUPERVISOR_TOKEN
+
+exec python3 /script.py

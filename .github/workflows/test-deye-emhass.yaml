@@ -1,18 +1,18 @@
-name: Test deye-solarmanpy
+name: Test deye-emhass
 
 on:
   push:
     branches: [main]
-    paths: ["deye-solarmanpy/**"]
+    paths: ["deye-emhass/**"]
   pull_request:
-    paths: ["deye-solarmanpy/**"]
+    paths: ["deye-emhass/**"]
 
 jobs:
   test:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: deye-solarmanpy
+        working-directory: deye-emhass
     steps:
       - uses: actions/checkout@v4.1.1
       - uses: actions/setup-python@v5

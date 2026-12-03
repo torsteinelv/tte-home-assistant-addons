@@ -2,6 +2,7 @@
 
 ## 2.0.0
 
+- Ny add-on (`deye-emhass`), etterfølger til `deye-solarmanpy` 1.x.
 - Skrevet om fra bunnen.
 - Leser og publiserer alle sensorene (MQTT discovery), så den kan erstatte
   den arkiverte Solarman-integrasjonen.
@@ -11,9 +12,4 @@
 - Signerte verdier regnes nå riktig (Solarman-integrasjonen var 1 av, f.eks.
   -98 W i stedet for -99 W).
 - Tokenet logges ikke.
-- 1.x-innstillingene `ip`/`serialnumber` blir tatt over. `dry_run` er på som
-  standard, så styringen står stille til den slås av.
-
-## 1.0.11
-
-- `dump_registers` (bare lesing) og tokenet fjernet fra loggen.
+- 1.x-innstillingene `ip`/`serialnumber` forstås. `dry_run` er på som standard.

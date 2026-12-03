@@ -1,11 +1,25 @@
 ARG BUILD_FROM
 FROM ${BUILD_FROM}
 
-COPY requirements.txt /tmp/requirements.txt
-RUN pip3 install --no-cache-dir -r /tmp/requirements.txt && rm /tmp/requirements.txt
+# Set shell
+SHELL ["/bin/ash", "-o", "pipefail", "-c"]
 
-COPY app /app
-COPY run.sh /run.sh
-RUN chmod a+x /run.sh
+# Install requirements for add-on
+RUN \
+    apk update && \
+    apk add --no-cache \
+        python3 \
+        py3-pip && \
+    pip3 install --upgrade pip && \
+    pip3 install pysolarmanv5 requests websockets asyncws
 
+# Copy data for add-on
+COPY script.py /
+COPY run.sh /
+RUN chmod a+x /script.py /run.sh
+
+# Define an environment variable
+ENV SUPERVISOR_TOKEN=${SUPERVISOR_TOKEN}
+
+# Start the shell script
 CMD ["/run.sh"]

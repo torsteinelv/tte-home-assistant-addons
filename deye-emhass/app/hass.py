@@ -32,8 +32,8 @@ class HomeAssistant:
     def notify(self, message: str) -> None:
         try:
             self._s.post(f"{self._base}/services/persistent_notification/create",
-                         json={"title": "Deye Solarman", "message": message,
-                               "notification_id": "deye_solarmanpy"}, timeout=10)
+                         json={"title": "Deye EMHASS", "message": message,
+                               "notification_id": "deye_emhass"}, timeout=10)
         except requests.RequestException as err:
             log.warning("Could not create notification: %s", err)
 

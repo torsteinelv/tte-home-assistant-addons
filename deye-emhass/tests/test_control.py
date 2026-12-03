@@ -274,3 +274,42 @@ def test_refuses_unknown_register_and_values():
     for reg, val in ((100, 1), (244, 1), (210, 41), (262, 6000), (262, 50.5)):
         with pytest.raises(c.ControlFault):
             con._set(reg, val)
+
+
+def test_comm_drop_during_readback_is_not_a_fault():
+    inv = FakeInverter()
+    orig = inv.read
+    state = {"broken": False}
+
+    def read(first, last):
+        if state["broken"]:
+            raise InverterError("waiting before reconnect")
+        return orig(first, last)
+    inv.read = read
+    real_write = inv.write_one
+
+    def write(r, v):
+        real_write(r, v)
+        state["broken"] = True
+    inv.write_one = write
+    con, clock = ctl(inv)
+    con.apply(Targets(charge_amps=8))
+    assert con.fault is None
+    state["broken"] = False
+    clock.t += 61
+    con.apply(Targets(charge_amps=8))
+    assert con._applied.get(210) == 8 and len(inv.writes) == 1
+
+
+def test_stop_export_retried_while_faulted():
+    inv = FakeInverter({244: 0}, corrupt={262: 4900})
+    con, clock = ctl(inv, allow_export_mode=True)
+    con._applied[244] = 0
+    real_write = inv.write_one
+    inv.write_one = lambda r, v: (_ for _ in ()).throw(InverterError("down")) if r == 244 else real_write(r, v)
+    con.apply(Targets(soc=60))
+    assert con.fault and inv.regs[244] == 0
+    inv.write_one = real_write
+    clock.t += 61
+    con.apply(Targets(soc=60))
+    assert inv.regs[244] == 2

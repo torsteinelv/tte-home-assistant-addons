@@ -46,7 +46,7 @@ def load_options() -> dict:
         # Options from add-on 1.x: one inverter, controlled
         log.warning("Using 1.x options ip/serialnumber; please move them to 'inverters'")
         invs = [{"name": "inverter1", "host": opts["ip"], "serial": int(opts["serialnumber"]),
-                 "port": int(os.environ.get("DEYE_TEST_PORT", 8899)), "control": True}]
+                 "control": True}]
         opts["inverters"] = invs
     if not invs:
         raise ValueError("no inverters configured")
@@ -62,22 +62,42 @@ def load_options() -> dict:
 
 
 class SensorFilter:
-    """Drop glitches on total_increasing sensors (Energy dashboard spikes)."""
+    """Smooth over glitches on total_increasing sensors (Energy dashboard spikes).
+
+    A reading that goes backwards or jumps more than MAX_STEP is replaced by the
+    last good value, unless the new level is seen CONFIRM polls in a row
+    (counter reset, or the logger was offline for a while). Daily counters may
+    always drop to near zero (midnight reset).
+    """
 
     MAX_STEP = 50  # kWh between two polls
+    CONFIRM = 3
 
     def __init__(self, rmap):
         self._keys = {s.key for s in rmap.sensors if s.state_class == "total_increasing"}
         self._last: dict[tuple[str, str], float] = {}
+        self._pending: dict[tuple[str, str], tuple[float, int]] = {}
 
     def apply(self, name: str, values: dict) -> None:
         for key in self._keys & values.keys():
-            new, old = values[key], self._last.get((name, key))
-            if old is not None and not (old <= new <= old + self.MAX_STEP):
-                log.warning("%s %s: ignoring jump %s -> %s", name, key, old, new)
-                del values[key]
-                continue
-            self._last[(name, key)] = new
+            k = (name, key)
+            new, old = values[key], self._last.get(k)
+            ok = old is None or old <= new <= old + self.MAX_STEP
+            if not ok and key.startswith("daily_") and new <= 1:
+                ok = True
+            if not ok:
+                cand, seen = self._pending.get(k, (None, 0))
+                if cand is not None and cand <= new <= cand + self.MAX_STEP:
+                    seen += 1
+                else:
+                    seen = 1
+                self._pending[k] = (new, seen)
+                if seen < self.CONFIRM:
+                    log.warning("%s %s: holding %s, got %s", name, key, old, new)
+                    values[key] = old
+                    continue
+            self._pending.pop(k, None)
+            self._last[k] = new
 
 
 def mqtt_service(token: str) -> dict:
@@ -169,35 +189,42 @@ def main() -> int:
             values = decode_all(rmap, regs)
             sensor_filter.apply(inv.name, values)
             values["last_update"] = datetime.now(timezone.utc).isoformat()
-            values["connection"] = "Connected"
             misses[inv.name] = 0
         except InverterError as err:
             misses[inv.name] += 1
-            values = {"connection": "Disconnected"}
+            values = {}
             log.warning("Polling %s failed (%s in a row): %s", inv.name, misses[inv.name], err)
+        status = {"connection": "Connected" if misses[inv.name] == 0 else "Disconnected"}
         if controller and inv is master:
-            values["control_status"] = (f"fault: {controller.fault}" if controller.fault
+            status["control_status"] = (f"fault: {controller.fault}" if controller.fault
                                         else "dry run" if controller.dry_run else "active")
-        if publisher:
-            publisher.announce(inv.name, inv.cfg.serial, rmap, control=inv is master)
-            publisher.state(inv.name, values, online=misses[inv.name] < 3)
+        publisher.announce(inv.name, inv.cfg.serial, rmap, control=inv is master)
+        publisher.state(inv.name, values, status, online=misses[inv.name] < 3)
 
     poll = max(10, int(opts.get("poll_interval", 30)))
     control_every = 60
     next_control = 0.0
+    def guarded(what, fn, *args):
+        try:
+            fn(*args)
+        except Exception:  # noqa: BLE001 - keep running, never die silently
+            log.exception("Unexpected error in %s", what)
+            if controller:
+                controller.stop_export(f"unexpected error in {what}")
+
+    def control_step():
+        nonlocal next_control
+        if controller and time.monotonic() >= next_control:
+            next_control = time.monotonic() + control_every
+            controller.apply(read_targets(ha, entities))
+
     while not stop.is_set():
         started = time.monotonic()
-        try:
-            connect_mqtt()
+        guarded("MQTT", connect_mqtt)
+        if publisher:
             for inv in inverters:
-                poll_one(inv)
-            if controller and time.monotonic() >= next_control:
-                controller.apply(read_targets(ha, entities))
-                next_control = time.monotonic() + control_every
-        except Exception:  # noqa: BLE001 - keep running, never die silently
-            log.exception("Unexpected error in main loop")
-            if controller:
-                controller.stop_export("unexpected error")
+                guarded(f"polling {inv.name}", poll_one, inv)
+        guarded("control", control_step)
         stop.wait(max(1.0, poll - (time.monotonic() - started)))
 
     log.info("Stopping")

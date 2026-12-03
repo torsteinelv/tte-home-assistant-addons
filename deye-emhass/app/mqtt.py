@@ -12,7 +12,7 @@ from .decoder import RegisterMap
 
 log = logging.getLogger(__name__)
 
-PREFIX = "deye_solarmanpy"
+PREFIX = "deye_emhass"
 DISCOVERY = "homeassistant"
 
 
@@ -74,6 +74,7 @@ class Publisher:
             }
             if key in ("connection", "control_status"):
                 cfg["availability"] = [{"topic": f"{PREFIX}/status"}]
+                cfg["state_topic"] = f"{PREFIX}/{name}/status"
             if dclass:
                 cfg["device_class"] = dclass
             if unit:
@@ -88,9 +89,11 @@ class Publisher:
             )
         self._announced.add(name)
 
-    def state(self, name: str, values: dict[str, Any], online: bool) -> None:
+    def state(self, name: str, values: dict[str, Any], status: dict[str, Any],
+              online: bool) -> None:
         self._client.publish(f"{PREFIX}/{name}/availability",
                              "online" if online else "offline", qos=1, retain=True)
+        self._client.publish(f"{PREFIX}/{name}/status", json.dumps(status), qos=0, retain=True)
         if values:
             # Only the latest reading matters; not retained so a restart never
             # replays an old reading as current.

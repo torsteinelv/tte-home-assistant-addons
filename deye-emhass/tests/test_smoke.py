@@ -14,8 +14,8 @@ from tests.fake_logger import FakeLogger
 def test_main_loop_runs_and_stops(tmp_path: Path):
     fake = FakeLogger(42, {203: 5720, 204: 330, 205: 4500, 210: 0, 244: 2, 262: 5023})
     opts = {
-        "ip": "127.0.0.1", "serialnumber": "42",  # 1.x style options are migrated
-        "inverters": [], "poll_interval": 10, "publish_sensors": False,
+        "inverters": [{"name": "inverter1", "host": "127.0.0.1", "serial": 42,
+                       "port": fake.port, "control": True}], "poll_interval": 10, "publish_sensors": False,
         "control": {"enabled": True, "dry_run": True, "min_soc": 20, "max_soc": 90,
                     "max_charge_amps": 40, "allow_export_mode": False,
                     "plan_max_age_minutes": 15},
@@ -23,8 +23,6 @@ def test_main_loop_runs_and_stops(tmp_path: Path):
     }
     (tmp_path / "options.json").write_text(json.dumps(opts))
     env = {**os.environ, "CONFIG_PATH": str(tmp_path / "options.json"), "SUPERVISOR_TOKEN": "x"}
-    # point the 1.x-migrated inverter at the fake logger's port
-    env["DEYE_TEST_PORT"] = str(fake.port)
     proc = subprocess.Popen([sys.executable, "-m", "app.main"], cwd=Path(__file__).parents[1],
                             env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     time.sleep(4)

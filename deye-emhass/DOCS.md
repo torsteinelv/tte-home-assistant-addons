@@ -1,4 +1,4 @@
-# Deye Solarman
+# Deye EMHASS
 
 Leser Deye hybrid-invertere (enfase, SUN-*-SG*LP1) over Solarman V5 og
 styrer batteriet trygt etter planen fra EMHASS.
@@ -69,8 +69,9 @@ Sikringer:
 | `control.plan_max_age_minutes` | 15 | |
 | `dump_registers` | | Bare lesing, f.eks. `140-180,244-285`, logges ved oppstart |
 
-## Oppgradering fra 1.x
+## Forhold til deye-solarmanpy
 
-`ip` og `serialnumber` fra 1.x blir brukt som `inverter1` (med styring) så
-lenge `inverters` er tom. NB: `dry_run` er på som standard, så 2.0 skriver
-ingenting før den slås av.
+Dette er etterfølgeren til `deye-solarmanpy` (1.x), men en egen add-on slik at
+de kan kjøre side om side mens den nye testes i `dry_run`. `ip` og
+`serialnumber` i 1.x-format blir også forstått her (som `inverter1` med
+styring) hvis `inverters` er tom.
