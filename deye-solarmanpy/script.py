@@ -35,6 +35,46 @@ def update_inverter_register(modbus, register_addr, new_value):
     write = modbus.write_multiple_holding_registers(register_addr, values=[new_value])
     return write
 
+def parse_register_ranges(spec):
+    """Parse "142-150,210,244-283" into a list of (start, count) blocks."""
+    blocks = []
+    for part in str(spec).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            first, last = (int(x, 0) for x in part.split("-", 1))
+        else:
+            first = last = int(part, 0)
+        if first < 0 or last < first or last > 0xFFFF:
+            raise ValueError(f"Invalid register range: {part}")
+        # Read at most 40 registers per request
+        for start in range(first, last + 1, 40):
+            blocks.append((start, min(40, last + 1 - start)))
+    return blocks
+
+
+def dump_registers(ip_address, serial_number, spec):
+    """Read the given holding registers and log them. Never writes."""
+    if not spec:
+        return
+    try:
+        blocks = parse_register_ranges(spec)
+    except ValueError as e:
+        logger.error(f"dump_registers: {e}")
+        return
+    try:
+        modbus = get_inverter_values(ip_address, serial_number)
+        for start, count in blocks:
+            values = modbus.read_holding_registers(register_addr=start, quantity=count)
+            for offset, value in enumerate(values):
+                reg = start + offset
+                logger.info(f"Register {reg} (0x{reg:04X}) = {value}")
+            time.sleep(1)
+    except Exception as e:
+        logger.error(f"dump_registers: error reading inverter: {e}")
+
+
 def main():
     # Define the path to the JSON file
     config_path = get_environment_variable("CONFIG_PATH", "/data/options.json")
@@ -59,7 +99,10 @@ def main():
         logger.error("Configuration values 'ip_address', 'serial_number', or 'token' are missing.")
         sys.exit(1)
 
-    logger.info(f"Configuration values: Token={token}, IP={ip_address}, Serial Number={serial_number}")
+    logger.info(f"Configuration values: IP={ip_address}, Serial Number={serial_number}")
+
+    # Read-only: log the registers listed in dump_registers once at startup
+    dump_registers(ip_address, serial_number, config_data.get("dump_registers"))
 
     # Home Assistant REST API URL
     url = "http://supervisor/core/api"
