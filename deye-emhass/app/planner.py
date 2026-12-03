@@ -36,6 +36,7 @@ BATTERY_V_RANGE = (38.0, 59.5)  # 14S: 2.7-4.25 V per cell; below 42 V counts as
 MIN_PV_STEPS = 8  # 4 h of future PV forecast
 TIMEOUT = (5, 180)  # connect, read
 GRID_IDLE_W = 100  # plan grid import up to this counts as "not buying"
+BATT_IDLE_W = 100  # plan battery power within this counts as resting
 
 
 class InputError(ValueError):
@@ -376,24 +377,26 @@ def targets_from_plan(plan: Plan | None, now: datetime, soc_pct: float | None,
     not_buying = p_grid <= GRID_IDLE_W
     grid_charge = grid_charge_w(row, p_batt)
 
-    # Rules, first match wins (see DOCS.md):
+    # Rules, first match wins (see DOCS.md). Battery power within
+    # BATT_IDLE_W counts as "resting" (EMHASS often plans e.g. -90 W).
+    charging, discharging = p_batt < -BATT_IDLE_W, p_batt > BATT_IDLE_W
     if soc_pct < 30:                              # rescue
         soc, amps, export = 30, max_amps, False
-    elif p_batt > 100 and p_grid < -100:          # selling from the battery
+    elif discharging and p_grid < -100:           # selling from the battery
         soc, amps, export = max(plan_soc, 30), 0, True
     elif not_buying:                              # self use: the inverter balances itself
         # Zero export covers the load from the battery and charges from PV. The
         # charge current (register 210) limits PV charging too, so it is set to
         # the maximum; with the target at 30 % there is no charging from the grid.
         soc, amps, export = 30, max_amps, False
-    elif p_batt < -10 and grid_charge <= GRID_IDLE_W:
-        # Charging from the sun while the house buys a little: same as self use,
-        # a higher target would make the inverter top up from the grid.
-        soc, amps, export = 30, max_amps, False
-    elif p_batt < -10:                            # buying power to charge the battery
+    elif charging and grid_charge <= GRID_IDLE_W:
+        # The sun charges the battery while the house buys a little: no higher
+        # target, it would make the inverter top up from the grid.
+        soc, amps, export = max(soc_pct, 30), max_amps, False
+    elif charging:                                # buying power to charge the battery
         soc = max(plan_soc, soc_pct, 30)
         amps, export = min(abs(p_batt) / battery_v / 2, max_amps), False  # two inverters
-    elif p_batt > 10:                             # battery helps while still buying
+    elif discharging:                             # battery helps while still buying
         soc, amps, export = max(plan_soc, 30), 0, False
     else:                                         # hold the battery for later
         soc, amps, export = max(soc_pct, 30), 0, False
