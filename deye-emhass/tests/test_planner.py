@@ -25,9 +25,14 @@ def payload(states=None, soc=49.0, now=NOW, cfg=CFG):
 def test_matches_home_assistant_template_on_real_snapshot():
     """FIX['expected'] is what the HA template actually rendered (via /api/template)."""
     got, exp = payload(), FIX["expected"]
+    # Tomorrow's prices were known, so the add-on looks further ahead than the
+    # template's fixed 24 h; the first 24 h must be identical.
+    assert got["prediction_horizon"] > 96 and got["delta_forecast_daily"] == 2
     for key in exp:
-        if key != "load_cost_forecast":
-            assert got[key] == exp[key], key
+        if key in ("load_cost_forecast", "prediction_horizon"):
+            continue
+        g = got[key][:96] if key.endswith("_forecast") else got[key]
+        assert g == exp[key], key
 
 
 def test_hourly_prices_change_at_the_right_quarter():
@@ -86,9 +91,10 @@ def test_deferrable_deadline_and_rush():
     assert steps_until(now, 8, OSLO) == 40
     st["input_boolean.tesla_lad_na"]["state"] = "on"
     assert payload(st)["def_end_timestep"] == [0, 16]
-    st["sensor.def_total_hours_ev"]["state"] = "40"
+    st["sensor.def_total_hours_ev"]["state"] = "60"
     st["input_boolean.tesla_lad_na"]["state"] = "off"
-    assert payload(st)["def_end_timestep"] == [0, 96]
+    p = payload(st)
+    assert p["def_end_timestep"] == [0, p["prediction_horizon"]]  # capped at the horizon
 
 
 def test_configurable_deferrable_loads():
@@ -314,3 +320,16 @@ def test_grid_charge_needs_pv_and_load_columns_else_counts_as_grid():
     assert grid_charge_w({"P_PV": 3000, "P_Load": 500}, -1500) == 0
     assert grid_charge_w({"P_PV": 1000, "P_Load": 500}, -1500) == 1000
     assert grid_charge_w({"P_PV": 3000, "P_Load": 500}, 800) == 0
+
+
+
+def test_horizon_follows_available_prices():
+    p = payload()
+    n = p["prediction_horizon"]
+    assert 96 < n <= 192
+    assert all(len(p[k]) == n for k in ("pv_power_forecast", "load_cost_forecast", "prod_price_forecast"))
+    st = json.loads(json.dumps(FIX["states"]))  # without tomorrow's prices: 24 h, padded
+    for k in ("sensor.fastpris_kalkulert", "sensor.nordpool_kwh_no2_nok_3_10_0"):
+        st[k]["attributes"]["raw_tomorrow"] = []
+    p = payload(st)
+    assert p["prediction_horizon"] == 96 and p["delta_forecast_daily"] == 1

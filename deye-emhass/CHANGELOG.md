@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.3.0
+
+- Planen ser så langt fram som det finnes priser, 24-48 timer (i praksis til
+  midnatt i morgen når morgendagens priser er kjent, ca. 35 timer), i stedet
+  for alltid 24 timer. Da ser EMHASS også neste dags topper og kan lade
+  mellom dem. `delta_forecast_daily` sendes med.
+
 ## 2.2.2
 
 - En manglende `soc_entity`/`charge_amps_entity`/`export_entity`/`plan_entity`

@@ -29,7 +29,8 @@ from .control import Targets
 log = logging.getLogger(__name__)
 
 STEP = timedelta(minutes=15)
-HORIZON = 96
+HORIZON = 96  # minimum: 24 h
+MAX_HORIZON = 192  # 48 h, used when tomorrow's prices are known
 MIN_PRICE_STEPS = 16  # refuse to optimise with less than 4 h of real prices
 BATTERY_V_RANGE = (38.0, 59.5)  # 14S: 2.7-4.25 V per cell; below 42 V counts as 0 %
 MIN_PV_STEPS = 8  # 4 h of future PV forecast
@@ -116,7 +117,7 @@ def price_series(entries: list[dict], start: datetime) -> list[float]:
             continue
     out: list[float] = []
     t = start
-    while len(out) < HORIZON:
+    while len(out) < MAX_HORIZON:
         hit = next((v for a, b, v in spans if a <= t < b), None)
         if hit is None:
             break
@@ -175,7 +176,9 @@ def build_payload(states: dict[str, dict], cfg: EmhassConfig, soc_pct: float,
     if len(pv) < 2 * MIN_PV_STEPS:
         raise InputError(f"PV forecast missing or stale ({len(pv)} steps)")
 
-    deadline = min(HORIZON, steps_until(now, cfg.deadline_hour, tz))
+    # Look as far ahead as there are real prices (24-48 h).
+    horizon = min(MAX_HORIZON, max(HORIZON, min(len(load), len(prod))))
+    deadline = min(horizon, steps_until(now, cfg.deadline_hour, tz))
     hours, ends = [], []
     for d in cfg.deferrable_loads:
         h = _num(state(d.hours_entity))
@@ -192,7 +195,7 @@ def build_payload(states: dict[str, dict], cfg: EmhassConfig, soc_pct: float,
         else:
             end = max(deadline, int(h * 4))
         hours.append(h)
-        ends.append(min(end, HORIZON))
+        ends.append(min(end, horizon))
     n = len(cfg.deferrable_loads)
     current = state(cfg.def_current_state_entity)
     try:
@@ -204,10 +207,11 @@ def build_payload(states: dict[str, dict], cfg: EmhassConfig, soc_pct: float,
 
     # Pad like the template did; the minimum above guarantees real data first.
     return {
-        "pv_power_forecast": (pv + [0] * HORIZON)[:HORIZON],
-        "load_cost_forecast": (load + [load[-1]] * HORIZON)[:HORIZON],
-        "prod_price_forecast": (prod + [prod[-1]] * HORIZON)[:HORIZON],
-        "prediction_horizon": HORIZON,
+        "pv_power_forecast": (pv + [0] * horizon)[:horizon],
+        "load_cost_forecast": (load + [load[-1]] * horizon)[:horizon],
+        "prod_price_forecast": (prod + [prod[-1]] * horizon)[:horizon],
+        "prediction_horizon": horizon,
+        "delta_forecast_daily": math.ceil(horizon / HORIZON),
         "soc_init": round(min(max(soc_pct, 0.0), 100.0) / 100, 4),
         "soc_final": cfg.soc_final,
         "def_current_state": current_state,
