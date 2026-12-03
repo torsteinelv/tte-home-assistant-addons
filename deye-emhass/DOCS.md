@@ -70,7 +70,9 @@ Slik går det:
 1. I bakgrunnen, hvert `emhass.interval_minutes`, leses batterispenningen fra
    inverteren og sensorene over fra Home Assistant. Mangler priser (under 4
    timer), solprognose eller timer for en last, optimeres det ikke den runden.
-   Prisene legges per kvarter etter tiden de gjelder for.
+   Prisene legges per kvarter etter tiden de gjelder for. Planen ser så langt
+   fram som det finnes priser (24-48 timer), så morgendagens topper kommer med
+   når Nord Pool har publisert dem.
 2. `naive-mpc-optim` kjøres, og planen hentes fra `/api/v1/plan`. Den brukes
    bare når `/api/v1/last-run` sier `ok`, kjøringen var en
    `naive-mpc-optim`, og planen er fra etter forespørselen.
