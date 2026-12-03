@@ -78,9 +78,24 @@ Slik går det:
    (`""` = vanlige navn som `sensor.p_batt_forecast`, `dev_` =
    `sensor.dev_*`). Feiler publiseringen, brukes planen likevel.
 4. Hvert minutt regnes målene ut fra planens rad for nå (EMHASS kan starte
-   planen et halvt kvarter fram), med de samme reglene som før. Mangler verdier
-   i raden, eller er planen eldre enn 4 x `plan_max_age_minutes`, endres
-   ingenting. Salg krever en plan nyere enn `plan_max_age_minutes`.
+   planen et halvt kvarter fram). Mangler verdier i raden, eller er planen eldre
+   enn 4 x `plan_max_age_minutes`, endres ingenting. Salg krever en plan nyere
+   enn `plan_max_age_minutes`. Reglene, første som passer gjelder:
+
+   | Planen | SOC-mål | Ladestrøm | Salg |
+   |---|---|---|---|
+   | SOC under 30 % | 30 % | 40 A | nei |
+   | batteri ut, nett ut | planens | 0 | ja |
+   | nett rundt 0 (±100 W) | 30 % | 0 | nei |
+   | batteri lader, nett kjøper | max(planens, nå) | effekt / spenning / 2 | nei |
+   | batteri ut, nett kjøper | planens | 0 | nei |
+   | batteri hviler, nett kjøper | nåværende (låst) | 0 | nei |
+
+   «Nett rundt 0» betyr at planen klarer seg selv: målet går ned til 30 % og
+   inverteren dekker forbruket fra batteriet og lader med overskuddssol i
+   nulleksport, også når planen viser lading fra sol. Låsing skjer bare når
+   planen kjøper strøm og vil spare batteriet til senere. Faller nettet ut,
+   lades det med 40 A.
 5. Urimelig batterispenning (utenfor 42-59,5 V) gjør at runden hoppes over.
 
 Fristen for utsatte laster er neste `emhass.deadline_hour` i Home Assistants

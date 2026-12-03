@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.2.0
+
+- Nye regler for `source: emhass`: når planens nett står rundt 0 settes målet
+  til 30 % og inverteren balanserer selv (bruker batteriet, lader med sol).
+  Batteriet låses bare når planen kjøper strøm og vil spare det til senere.
+
 ## 2.1.0
 
 - Ny kilde `control.source: emhass`: add-on-en kjører EMHASS-optimeringen selv

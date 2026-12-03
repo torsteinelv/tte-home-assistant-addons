@@ -169,9 +169,9 @@ def test_no_plan_old_plan_and_missing_values_mean_no_opinion():
 
 
 def test_round_half_up_like_jinja():
-    plan, now = plan_with([{"P_batt": -2525, "P_grid": 0, "SOC_opt": 0.5}])
+    plan, now = plan_with([{"P_batt": -2525, "P_grid": 3000, "SOC_opt": 0.5}])
     assert T(plan, now).charge_amps == 25
-    plan, now = plan_with([{"P_batt": -2550, "P_grid": 0, "SOC_opt": 0.5}])
+    plan, now = plan_with([{"P_batt": -2550, "P_grid": 3000, "SOC_opt": 0.5}])
     assert T(plan, now).charge_amps == 26
 
 
@@ -272,3 +272,18 @@ def test_worker_skips_on_implausible_voltage(server):
     w = main.PlanWorker(EmhassConfig(url=server), Emhass(server), FakeHA(FIX["states"]),
                         lambda: (655.35, None, 230))
     assert w.refresh() is False and FakeEmhass.calls == []
+
+
+def test_grid_zero_means_self_use_even_when_plan_charges_from_sun():
+    for p_batt in (-2500, 0, 1500):  # sun charging, idle, covering the load
+        plan, now = plan_with([{"P_batt": p_batt, "P_grid": 40, "SOC_opt": 0.8}])
+        t = T(plan, now, soc=60)
+        assert (t.soc, t.charge_amps, t.export) == (30, 0, False), p_batt
+
+
+def test_hold_only_when_buying_from_grid():
+    plan, now = plan_with([{"P_batt": 0, "P_grid": 1500, "SOC_opt": 0.6}])
+    assert T(plan, now, soc=60).soc == 60  # winter: save the battery for later
+    plan, now = plan_with([{"P_batt": 800, "P_grid": 1500, "SOC_opt": 0.55}])
+    t = T(plan, now, soc=60)
+    assert (t.soc, t.charge_amps) == (55, 0)  # discharging part of the load
