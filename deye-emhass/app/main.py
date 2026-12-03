@@ -170,7 +170,7 @@ def main() -> int:
         "soc": ctrl.get("soc_entity", "input_text.emhass_deye_set_soc"),
         "charge_amps": ctrl.get("charge_amps_entity", "input_text.emhass_deye_charge_amps"),
         "export": ctrl.get("export_entity", ""),
-        "plan": ctrl.get("plan_entity", "sensor.optim_status"),
+        "plan": ctrl.get("plan_entity", "sensor.soc_batt_forecast"),
     }
     ha = HomeAssistant(token)
     sensor_filter = SensorFilter(rmap)
