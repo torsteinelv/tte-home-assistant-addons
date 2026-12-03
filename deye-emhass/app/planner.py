@@ -31,7 +31,8 @@ log = logging.getLogger(__name__)
 STEP = timedelta(minutes=15)
 HORIZON = 96
 MIN_PRICE_STEPS = 16  # refuse to optimise with less than 4 h of real prices
-BATTERY_V_RANGE = (42.0, 59.5)  # 14S: 3.0-4.25 V per cell
+BATTERY_V_RANGE = (38.0, 59.5)  # 14S: 2.7-4.25 V per cell; below 42 V counts as 0 %
+MIN_PV_STEPS = 8  # 4 h of future PV forecast
 TIMEOUT = (5, 180)  # connect, read
 
 
@@ -62,6 +63,7 @@ class EmhassConfig:
     soc_final: float = 0.5
     publish_prefix: str | None = None  # None = don't publish; "" = standard names
     interval_s: int = 300
+    ts_round: str = "first"  # EMHASS method_ts_round: first (floor) or nearest
 
     def entities(self) -> list[str]:
         out = [self.load_cost_entity, self.prod_price_entity, self.pv_today_entity,
@@ -88,6 +90,14 @@ def _num(value: Any) -> float | None:
 def floor_step(now: datetime) -> datetime:
     now = now.astimezone(timezone.utc)
     return now.replace(minute=now.minute - now.minute % 15, second=0, microsecond=0)
+
+
+def plan_start(now: datetime, ts_round: str) -> datetime:
+    """Where EMHASS starts the plan (its method_ts_round), so prices line up."""
+    start = floor_step(now)
+    if ts_round == "nearest" and now.astimezone(timezone.utc) - start >= STEP / 2:
+        start += STEP
+    return start
 
 
 def price_series(entries: list[dict], start: datetime) -> list[float]:
@@ -150,7 +160,7 @@ def build_payload(states: dict[str, dict], cfg: EmhassConfig, soc_pct: float,
     def state(eid: str) -> Any:
         return (states.get(eid) or {}).get("state")
 
-    start = floor_step(now)
+    start = plan_start(now, cfg.ts_round)
     load = price_series(attr(cfg.load_cost_entity, "raw_today")
                         + attr(cfg.load_cost_entity, "raw_tomorrow"), start)
     prod = price_series(attr(cfg.prod_price_entity, "raw_today")
@@ -159,17 +169,19 @@ def build_payload(states: dict[str, dict], cfg: EmhassConfig, soc_pct: float,
         raise InputError(f"too few prices (buy {len(load)}, sell {len(prod)} steps)")
     forecast = attr(cfg.pv_today_entity, "detailedForecast") + attr(cfg.pv_tomorrow_entity,
                                                                     "detailedForecast")
-    if not forecast:
-        raise InputError("no PV forecast")
     pv_now = _num(state(cfg.pv_now_entity))
     pv = pv_series(forecast, pv_now if pv_now is not None else 0.0, now)
+    if len(pv) < 2 * MIN_PV_STEPS:
+        raise InputError(f"PV forecast missing or stale ({len(pv)} steps)")
 
     deadline = min(HORIZON, steps_until(now, cfg.deadline_hour, tz))
     hours, ends = [], []
     for d in cfg.deferrable_loads:
         h = _num(state(d.hours_entity))
         if h is None:
-            raise InputError(f"{d.hours_entity} is not a number ({state(d.hours_entity)!r})")
+            log.warning("%s is not a number (%r), planning 0 hours", d.hours_entity,
+                        state(d.hours_entity))
+            h = 0.0
         h = max(0.0, h)
         rush = bool(d.rush_entity) and state(d.rush_entity) == "on"
         if h <= 0:
@@ -324,8 +336,11 @@ def targets_from_plan(plan: Plan | None, now: datetime, soc_pct: float | None,
     None means "inputs failed" (controller goes safe after a while); a Targets
     with only plan_age_s means "no opinion" (nothing is changed, export off).
     """
-    if soc_pct is None or battery_v is None:
+    if battery_v is None:
         return None
+    if soc_pct is None:
+        # Implausible battery voltage: change nothing, but stop selling at once.
+        return Targets(export=False, plan_age_s=None)
     if plan is None:
         return Targets(plan_age_s=None)
     age = (now - plan.generated_at).total_seconds()

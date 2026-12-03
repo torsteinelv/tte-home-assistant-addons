@@ -55,10 +55,26 @@ def test_refuses_to_optimise_on_missing_inputs():
     st["sensor.solcast_pv_forecast_forecast_tomorrow"]["attributes"]["detailedForecast"] = []
     with pytest.raises(InputError):
         payload(states=st)
-    st = json.loads(json.dumps(FIX["states"]))
-    st["sensor.def_total_hours_ev"]["state"] = "unavailable"
+    st = json.loads(json.dumps(FIX["states"]))  # only past PV entries = stale forecast
+    for k in ("sensor.solcast_pv_forecast_forecast_today", "sensor.solcast_pv_forecast_forecast_tomorrow"):
+        st[k]["attributes"]["detailedForecast"] = [
+            f for f in st[k]["attributes"]["detailedForecast"] if f["period_start"] < "2026-12-03T12:00"]
     with pytest.raises(InputError):
         payload(states=st)
+
+
+def test_unavailable_deferrable_hours_plan_zero():
+    st = json.loads(json.dumps(FIX["states"]))
+    st["sensor.def_total_hours_ev"]["state"] = "unavailable"
+    assert payload(states=st)["def_total_hours"] == [0.0, 0.0]
+
+
+def test_prices_start_where_emhass_starts_the_plan():
+    from app.planner import plan_start
+    t = datetime(2026, 12, 3, 12, 8, tzinfo=timezone.utc)
+    assert plan_start(t, "first").minute == 0
+    assert plan_start(t, "nearest").minute == 15
+    assert plan_start(t.replace(minute=5), "nearest").minute == 0
 
 
 def test_deferrable_deadline_and_rush():
@@ -89,8 +105,15 @@ def test_steps_until_after_midnight_and_dst():
 
 def test_battery_soc_plausibility_and_rounding():
     assert battery_soc(50.23) == 49  # same as sensor.deyebattery_percentage
+    assert battery_soc(40.0) == 0  # low but real: counts as empty (rescue charging)
     for v in (0, 30, 655.35, None):
         assert battery_soc(v) is None
+
+
+def test_implausible_voltage_stops_export_at_once():
+    plan, now = plan_with([{"P_batt": 3800, "P_grid": -3300, "SOC_opt": 0.44}])
+    t = targets_from_plan(plan, now, None, 655.35, 230, 900)
+    assert t.export is False and t.soc is None and t.charge_amps is None
 
 
 def plan_with(rows, start_min=0, age_min=1, now_min=7):
@@ -135,7 +158,7 @@ def test_plan_rounded_to_next_quarter_is_used():
 
 def test_no_plan_old_plan_and_missing_values_mean_no_opinion():
     assert targets_from_plan(None, datetime.now(timezone.utc), 50, 50, 230, 900).soc is None
-    assert targets_from_plan(None, datetime.now(timezone.utc), None, 50, 230, 900) is None
+    assert targets_from_plan(None, datetime.now(timezone.utc), None, None, 230, 900) is None
     plan, now = plan_with([{"P_batt": 0, "P_grid": 0, "SOC_opt": 0.5}] * 8)
     assert T(plan, now + timedelta(hours=3)).soc is None  # beyond the plan
     plan, now = plan_with([{"P_batt": 0, "P_grid": 0, "SOC_opt": 0.5}] * 96, age_min=61)

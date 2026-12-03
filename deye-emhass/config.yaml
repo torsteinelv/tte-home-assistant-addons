@@ -30,6 +30,8 @@ options:
     plan_max_age_minutes: 15
     source: home_assistant
   emhass:
+    deferrable_loads: []
+    ts_round: first
     interval_minutes: 5
     deadline_hour: 8
     soc_final: 0.5
@@ -65,6 +67,7 @@ schema:
     deferrable_loads:
       - hours_entity: str
         rush_entity: "str?"
+    ts_round: "list(first|nearest)?"
   dump_registers: "str?"
   # 1.x options, migrated to inverters[0] when inverters is empty
   ip: "str?"

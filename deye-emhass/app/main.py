@@ -128,6 +128,9 @@ class PlanWorker:
         while not stop.is_set():
             try:
                 ok = self.refresh()
+            except (requests.RequestException, InverterError, ValueError) as err:
+                log.warning("EMHASS optimisation failed, retrying in 60 s: %s", err)
+                ok = False
             except Exception:  # noqa: BLE001 - never kill the worker
                 log.exception("EMHASS optimisation failed")
                 ok = False
@@ -273,6 +276,7 @@ def main() -> int:
                 deadline_hour=int(em_opts.get("deadline_hour", 8)),
                 soc_final=float(em_opts.get("soc_final", 0.5)),
                 deferrable_loads=loads,
+                ts_round=em_opts.get("ts_round", "first"),
             )
             worker = PlanWorker(em_cfg, Emhass(em_cfg.url), ha, inverter_volts)
             log.info("Control source: EMHASS at %s, every %s s, %s deferrable loads",
@@ -329,7 +333,8 @@ def main() -> int:
                 log.warning("Could not read battery voltage: %s", err)
                 controller.apply(None)
                 return
-            controller.apply(targets_from_plan(worker.plan, datetime.now(timezone.utc), soc, vb, vg,
+            controller.apply(targets_from_plan(worker.plan, datetime.now(timezone.utc), soc,
+                                               vb, vg,
                                                controller.limits.plan_max_age_s))
 
     while not stop.is_set():
