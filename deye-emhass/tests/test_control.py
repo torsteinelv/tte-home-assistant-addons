@@ -10,7 +10,7 @@ from app.inverter import InverterError
 class FakeInverter:
     def __init__(self, regs=None, corrupt=None, fail_reads=False, fail_writes=False):
         self.fail_writes = fail_writes
-        self.regs = {203: 5720, 204: 330, 205: 4500, 210: 0, 244: 2, 262: 5023, **(regs or {})}
+        self.regs = {203: 5720, 204: 330, 205: 4500, 210: 0, 244: 2, 262: 5023, 274: 5, **(regs or {})}
         self.writes = []
         self.corrupt = corrupt or {}
         self.fail_reads = fail_reads
@@ -109,10 +109,10 @@ def test_export_needs_fresh_plan():
     con.apply(Targets(export=True, plan_age_s=3600))
     assert inv.writes == []  # stays zero export (already 2)
     con.apply(Targets(export=True, plan_age_s=30))
-    assert inv.writes == [(244, 0)]
+    assert inv.writes == [(274, 4), (244, 0)]
     clock.t += 61
     con.apply(Targets(export=True, plan_age_s=3600))
-    assert inv.writes[-1] == (244, 2)
+    assert inv.writes[-2:] == [(244, 2), (274, 5)]
 
 
 
@@ -358,7 +358,7 @@ def test_selling_sets_soc_floor_before_export():
     inv = FakeInverter()
     con, _ = ctl(inv, allow_export_mode=True)
     con.apply(Targets(export=True, soc=60, plan_age_s=5))
-    assert [r for r, _ in inv.writes] == [262, 244]
+    assert [r for r, _ in inv.writes] == [274, 262, 244]
 
 
 def test_fault_keeps_export_off_without_hammering():
@@ -372,3 +372,112 @@ def test_fault_keeps_export_off_without_hammering():
         clock.t += 60
         con.apply(Targets(soc=60))
     assert len(inv.writes) == n
+
+
+# -- grid charge (register 274 bit 0) ------------------------------------------
+
+def test_grid_charge_off_while_selling_and_back_on_after():
+    inv = FakeInverter()
+    con, clock = ctl(inv, allow_export_mode=True)
+    con.apply(Targets(export=True, soc=40, plan_age_s=5))
+    assert inv.regs[274] == 4 and inv.regs[244] == 0
+    clock.t += 1
+    con.apply(Targets(export=False, soc=40, plan_age_s=5))
+    assert inv.regs[244] == 2 and inv.regs[274] == 5
+    # 244 goes back before grid charge
+    assert inv.writes[-2:] == [(244, 2), (274, 5)]
+
+
+def test_grid_charge_untouched_without_export_mode():
+    inv = FakeInverter()
+    con, _ = ctl(inv)
+    con.apply(Targets(export=True, soc=40, plan_age_s=5))
+    con.apply(Targets(export=False, soc=40, plan_age_s=5))
+    assert all(r != 274 for r, _ in inv.writes)
+
+
+def test_grid_charge_not_touched_when_not_selling():
+    inv = FakeInverter({274: 5})
+    con, _ = ctl(inv, allow_export_mode=True)
+    con.apply(Targets(export=False, soc=40, plan_age_s=5))
+    assert all(r != 274 for r, _ in inv.writes)
+    con.apply(Targets(export=False, soc=40, plan_age_s=5))
+    inv.regs[274] = 4  # user switched it off on the panel: we leave it
+    con.apply(Targets(export=False, soc=40, plan_age_s=5))
+    assert inv.regs[274] == 4
+
+
+def test_only_grid_charge_bit_changes():
+    inv = FakeInverter({274: 0b110101})
+    con, clock = ctl(inv, allow_export_mode=True)
+    con.apply(Targets(export=True, plan_age_s=5))
+    assert inv.regs[274] == 0b110100
+    clock.t += 1
+    con.apply(Targets(export=False, plan_age_s=5))
+    assert inv.regs[274] == 0b110101
+
+
+def test_other_flag_bits_can_never_be_written():
+    inv = FakeInverter()
+    con, _ = ctl(inv, allow_export_mode=True)
+    with pytest.raises(c.ControlFault):
+        con._set(274, 1)  # live value 5: would clear gen charge too
+
+
+def test_no_export_when_grid_charge_write_fails():
+    inv = FakeInverter()
+    real_write = inv.write_one
+    inv.write_one = lambda r, v: (_ for _ in ()).throw(InverterError("down")) if r == 274 else real_write(r, v)
+    con, _ = ctl(inv, allow_export_mode=True)
+    con.apply(Targets(export=True, soc=40, plan_age_s=5))
+    assert inv.regs[244] == 2 and con.fault is None
+
+
+def test_no_export_when_grid_charge_readback_wrong():
+    inv = FakeInverter(corrupt={274: 5})
+    con, _ = ctl(inv, allow_export_mode=True)
+    con.apply(Targets(export=True, soc=40, plan_age_s=5))
+    assert con.fault and inv.regs[244] == 2
+
+
+def test_stop_restores_grid_charge():
+    inv = FakeInverter()
+    con, _ = ctl(inv, allow_export_mode=True)
+    con.apply(Targets(export=True, soc=40, plan_age_s=5))
+    assert inv.regs[274] == 4
+    assert con.stop_export("add-on stopping") is True
+    assert inv.regs[244] == 2 and inv.regs[274] == 5
+
+
+def test_restore_retried_when_it_fails_first():
+    inv = FakeInverter()
+    con, clock = ctl(inv, allow_export_mode=True)
+    con.apply(Targets(export=True, soc=40, plan_age_s=5))
+    real_write = inv.write_one
+    inv.write_one = lambda r, v: (_ for _ in ()).throw(InverterError("down")) if r == 274 else real_write(r, v)
+    clock.t += 1
+    con.apply(Targets(export=False, soc=40, plan_age_s=5))
+    assert inv.regs[244] == 2 and inv.regs[274] == 4
+    inv.write_one = real_write
+    clock.t += 300
+    con.apply(Targets(export=False, soc=40, plan_age_s=5))
+    assert inv.regs[274] == 5
+
+
+def test_fault_restores_grid_charge():
+    inv = FakeInverter(corrupt={262: 4900})
+    con, clock = ctl(inv, allow_export_mode=True)
+    inv.corrupt = {}
+    con.apply(Targets(export=True, soc=40, plan_age_s=5))
+    assert inv.regs[274] == 4
+    inv.corrupt = {262: 4900}
+    clock.t += 61
+    con.apply(Targets(export=True, soc=60, plan_age_s=5))
+    assert con.fault and inv.regs[244] == 2 and inv.regs[274] == 5
+
+
+def test_start_up_repairs_grid_charge_left_off_by_a_crash():
+    inv = FakeInverter({244: 0, 274: 4})
+    con, _ = ctl(inv, allow_export_mode=True)
+    con.apply(Targets(export=False, soc=40, plan_age_s=5))
+    assert inv.regs[244] == 2 and inv.regs[274] == 5

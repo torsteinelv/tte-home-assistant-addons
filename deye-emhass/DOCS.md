@@ -18,13 +18,21 @@ Hver inverter får i tillegg `connection`, `last_update` og
 Bare den inverteren som har `control: true` blir styrt. I et
 parallelloppsett er det masteren; den andre følger etter.
 
-Pluginen kan bare skrive tre registre:
+Pluginen kan bare skrive fire registre:
 
 | Register | Hva | Lovlige verdier |
 |---|---|---|
 | 210 | Maks ladestrøm | 0 til `max_charge_amps` (aldri over 40 A) |
 | 262 | Spenningsmål tidsluke 1 | `min_soc`-`max_soc` gjort om til spenning, aldri over batteriets float-spenning (register 203) eller under tom-spenning (205) |
 | 244 | Arbeidsmodus | 2 = nulleksport, 0 = selge (bare med `allow_export_mode`) |
+| 274 | «Grid»-lading tidsluke 1 | Bare bit 0 kan endres, resten av registeret blir aldri rørt (bare med `allow_export_mode`) |
+
+Mens den selger, slås «Grid»-lading i tidsluke 1 av. Med den på dekker Deye
+i Selling First bare sin egen lastutgang og selger ingenting (målt
+3. desember 2026). Krysset slås på igjen med en gang salget stopper, når
+pluginen stopper, ved feil, og hvis pluginen finner inverteren i salgsmodus
+ved oppstart (f.eks. etter et krasj). Salg starter først når krysset er
+bekreftet av.
 
 Sikringer:
 
