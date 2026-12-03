@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.4.0
+
+- Salg fra batteriet virket ikke: i Selling First dekket Deye bare sin egen
+  lastutgang (ca. 0,9 kW) og huset kjøpte resten, når «Grid»-lading var
+  krysset av i tidsluke 1 (register 274 = 5). Mens den selger slås nå bit 0
+  i register 274 av, og på igjen når salget stopper, ved stopp, ved feil og
+  når salgsmodus blir funnet på ved oppstart. Bare den ene biten kan endres.
+
 ## 2.3.1
 
 - Rettet (funnet i første ekte kjøring): en liten planlagt lading (f.eks.
