@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.1.0
+
+- Ny kilde `control.source: emhass`: add-on-en kjører EMHASS-optimeringen selv,
+  henter planen fra `/api/v1/plan` og regner ut målene, så automasjonen,
+  `rest_command` og malsensorene i Home Assistant ikke trengs.
+- Batterispenning, SOC og nettspenning leses rett fra inverteren.
+- Fristen til kl. 08 regnes riktig også etter midnatt.
+
 ## 2.0.1
 
 - Standard `plan_entity` er nå `sensor.soc_batt_forecast`. `sensor.optim_status`

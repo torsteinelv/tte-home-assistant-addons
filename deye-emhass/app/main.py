@@ -11,14 +11,16 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import requests
 
 from .control import ControlLimits, Controller
-from .decoder import decode_all, load_register_map
+from .decoder import decode_all, decode_sensor, load_register_map
 from .hass import HomeAssistant, read_targets
 from .inverter import Inverter, InverterConfig, InverterError
 from .mqtt import Publisher
+from .planner import Emhass, EmhassConfig, build_payload, publish_ids, targets_from_plan
 
 log = logging.getLogger("deye")
 OPTIONS = Path(os.environ.get("CONFIG_PATH", "/data/options.json"))
@@ -173,6 +175,63 @@ def main() -> int:
         "plan": ctrl.get("plan_entity", "sensor.soc_batt_forecast"),
     }
     ha = HomeAssistant(token)
+
+    # Source "emhass": the add-on runs the optimisation itself (no HA automations).
+    source = ctrl.get("source", "home_assistant")
+    em_opts = opts.get("emhass") or {}
+    em_cfg = None
+    if controller and source == "emhass":
+        if not em_opts.get("url"):
+            log.error("control.source is emhass but emhass.url is not set; control disabled")
+            controller = None
+        else:
+            em_cfg = EmhassConfig(
+                url=em_opts["url"],
+                publish_prefix=em_opts.get("publish_prefix", ""),
+                interval_s=max(60, int(em_opts.get("interval_minutes", 5)) * 60),
+                deadline_hour=int(em_opts.get("deadline_hour", 8)),
+                soc_final=float(em_opts.get("soc_final", 0.5)),
+            )
+            log.info("Control source: EMHASS at %s, every %s s", em_cfg.url, em_cfg.interval_s)
+    emhass = Emhass(em_cfg.url) if em_cfg else None
+    local_tz = timezone.utc
+    if em_cfg:
+        try:
+            local_tz = ZoneInfo(ha.config().get("time_zone") or "UTC")
+        except Exception as err:  # noqa: BLE001
+            log.warning("Could not get Home Assistant time zone, using UTC: %s", err)
+        log.info("Deadlines use time zone %s", local_tz)
+    plan = None
+    next_optimize = 0.0
+    by_name = {d.name: d for d in rmap.sensors}
+    v_batt_def, v_grid_def = by_name["Battery Voltage"], by_name["Grid Voltage L1"]
+
+    def inverter_volts():
+        """Battery voltage, SOC (same 14S linear mapping as HA) and grid voltage."""
+        regs = master.read(v_grid_def.registers[0], v_batt_def.registers[0])
+        vb, vg = decode_sensor(v_batt_def, regs), decode_sensor(v_grid_def, regs)
+        soc = min(max((vb - 42.0) / (58.8 - 42.0) * 100, 0.0), 100.0)
+        return vb, soc, vg
+
+    def refresh_plan():
+        nonlocal plan, next_optimize
+        if time.monotonic() < next_optimize:
+            return
+        next_optimize = time.monotonic() + em_cfg.interval_s
+        wanted = [em_cfg.load_cost_entity, em_cfg.prod_price_entity, em_cfg.pv_today_entity,
+                  em_cfg.pv_tomorrow_entity, em_cfg.pv_now_entity, em_cfg.def_current_state_entity,
+                  *em_cfg.def_hours_entities, *[e for e in em_cfg.def_rush_entities if e]]
+        states = {e: ha.state(e) for e in wanted}
+        _, soc, _ = inverter_volts()
+        now = datetime.now(timezone.utc)
+        payload = build_payload(states, em_cfg, soc, now, now.astimezone(local_tz))
+        emhass.optimize(payload)
+        if em_cfg.publish_prefix:
+            emhass.publish(publish_ids(em_cfg.publish_prefix, len(em_cfg.def_hours_entities)))
+        new = emhass.plan()
+        if new:
+            plan = new
+            log.info("New EMHASS plan from %s (%s steps)", plan.generated_at.isoformat(), len(plan.rows))
     sensor_filter = SensorFilter(rmap)
     misses = {inv.name: 0 for inv in inverters}
 
@@ -216,7 +275,20 @@ def main() -> int:
         nonlocal next_control
         if controller and time.monotonic() >= next_control:
             next_control = time.monotonic() + control_every
-            controller.apply(read_targets(ha, entities))
+            if emhass is None:
+                controller.apply(read_targets(ha, entities))
+                return
+            try:
+                refresh_plan()
+            except (requests.RequestException, InverterError, ValueError) as err:
+                log.warning("EMHASS optimisation failed, keeping previous plan: %s", err)
+            try:
+                vb, soc, vg = inverter_volts()
+            except InverterError as err:
+                log.warning("Could not read battery voltage: %s", err)
+                controller.apply(None)
+                return
+            controller.apply(targets_from_plan(plan, datetime.now(timezone.utc), soc, vb, vg))
 
     while not stop.is_set():
         started = time.monotonic()

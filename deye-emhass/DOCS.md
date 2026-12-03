@@ -50,6 +50,30 @@ Sikringer:
   siste `plan_max_age_minutes`. Ellers går den tilbake til nulleksport.
 - `dry_run: true` logger bare hva som ville blitt skrevet.
 
+## Kilde for målene
+
+`control.source` bestemmer hvor SOC-mål, ladestrøm og salg kommer fra:
+
+- `home_assistant`: leses fra entitetene `soc_entity`, `charge_amps_entity` og
+  `export_entity` (automasjoner/maler i Home Assistant regner dem ut).
+- `emhass`: add-on-en kjører optimeringen selv, uten automasjoner:
+  1. Hvert `emhass.interval_minutes` henter den priser (`sensor.fastpris_kalkulert`,
+     Nord Pool), solprognose (Solcast) og behov for utsatte laster
+     (`sensor.def_total_hours_*`, «Lad nå») fra Home Assistant, og leser
+     batterispenning, SOC og nettspenning rett fra inverteren. Forespørselen er
+     den samme som malen i `packages/emhass.yaml` laget (testet mot et ekte
+     øyeblikksbilde).
+  2. Den kjører `naive-mpc-optim` og henter planen fra `/api/v1/plan`. En plan
+     brukes bare når `/api/v1/last-run` sier `ok` (ikke infeasible/feil).
+  3. Hvert minutt regnes målene ut fra planens kvarter med de samme reglene som
+     før. Med `emhass.publish_prefix` (f.eks. `dev_`) publiseres planen også til
+     Home Assistant som `sensor.dev_*`.
+  4. Feiler EMHASS, brukes forrige plan; når den blir eldre enn
+     `plan_max_age_minutes` slås salg av, og når den er brukt opp røres ingenting.
+
+Fristen for utsatte laster er neste `emhass.deadline_hour` (08) i Home
+Assistants tidssone; malen regnet for langt etter midnatt.
+
 ## Innstillinger
 
 | Innstilling | Standard | |
@@ -67,6 +91,12 @@ Sikringer:
 | `control.export_entity` | | Entitet som er `on` når planen vil selge |
 | `control.plan_entity` | `sensor.soc_batt_forecast` | Hjerteslag fra EMHASS. Må være en sensor som får nytt tidsstempel ved hver publisering; `optim_status` står ofte uendret på «Optimal» og ser da gammel ut |
 | `control.plan_max_age_minutes` | 15 | |
+| `control.source` | `home_assistant` | `home_assistant` eller `emhass` |
+| `emhass.url` | | F.eks. `http://10.10.0.29` |
+| `emhass.publish_prefix` | | Publiser planen som `sensor.<prefix>*` |
+| `emhass.interval_minutes` | 5 | |
+| `emhass.deadline_hour` | 8 | Frist for utsatte laster (Tesla, bereder) |
+| `emhass.soc_final` | 0.5 | |
 | `dump_registers` | | Bare lesing, f.eks. `140-180,244-285`, logges ved oppstart |
 
 ## Forhold til deye-solarmanpy
