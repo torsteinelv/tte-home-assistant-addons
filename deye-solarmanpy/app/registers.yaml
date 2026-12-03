@@ -148,7 +148,6 @@ sensors:
   rule: 1
   registers:
   - 0x00BD
-  state_class: measurement
   scale: 1
   icon: mdi:battery
   lookup:

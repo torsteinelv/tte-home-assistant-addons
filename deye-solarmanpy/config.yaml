@@ -12,11 +12,7 @@ hassio_api: true
 services:
   - mqtt:want
 options:
-  inverters:
-    - name: inverter1
-      host: ""
-      serial: 0
-      control: true
+  inverters: []
   poll_interval: 30
   publish_sensors: false
   control:
@@ -54,3 +50,6 @@ schema:
     plan_entity: "str?"
     plan_max_age_minutes: "int(5,60)"
   dump_registers: "str?"
+  # 1.x options, migrated to inverters[0] when inverters is empty
+  ip: "str?"
+  serialnumber: "str?"

@@ -2,23 +2,32 @@
 
 Safety rules (hard-coded, options can only make them stricter):
 
-* Only the registers in WRITABLE can ever be written.
-* Every value is checked against hard limits before it is sent.
-* The charge voltage target can never exceed the battery's own float voltage
-  (register 203) or go below its empty voltage (register 205), read live
-  from the inverter.
-* Every write is read back. A mismatch latches the controller into "fault":
-  no more writes until the add-on is restarted, and it tries once to put the
-  inverter back into the safe state (zero export, no grid charging).
-* Writes per register are rate limited, and there is a global hourly cap.
-* Export mode (selling from the battery) needs allow_export_mode, a fresh
-  plan heartbeat and is dropped back to zero export when the plan goes stale.
+* Only the registers in WRITABLE can ever be written, and every value is
+  checked against hard limits right before it is sent.
+* Out-of-range or non-finite targets are ignored (logged), never clamped into
+  range, so a bad input can not drive the battery anywhere.
+* The charge voltage target can never exceed the battery's float voltage
+  (register 203) or go below its empty voltage (register 205), read live.
+  Implausible readings skip the cycle; only repeated ones count as a fault.
+* A register is only written when its target changes (like add-on 1.x), so
+  manual changes on the inverter panel stay until the plan asks for a new
+  value. Before writing, the register is read; after writing it is read back
+  (with re-reads to ride out a garbled frame). A confirmed mismatch latches a
+  fault: no more writes until restart, and export mode is switched off.
+  Charging settings are left alone on a fault, so the battery keeps charging.
+* Each register is written at most once a minute and all writes together at
+  most MAX_WRITES_PER_HOUR an hour; above that, writes are postponed.
+  Failed write attempts count too, with growing back-off per register.
+* Export mode (selling from the battery) needs allow_export_mode and a fresh
+  plan heartbeat. It is switched off when the plan or Home Assistant goes
+  away, on a fault, and when the add-on stops.
 * dry_run logs what would be written and writes nothing.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -46,7 +55,9 @@ WRITABLE = {
 }
 
 MIN_SECONDS_BETWEEN_WRITES = 60
-MAX_WRITES_PER_HOUR = 30
+MAX_WRITES_PER_HOUR = 40
+READBACK_TRIES = 3
+BAD_SETTINGS_BEFORE_FAULT = 3
 
 
 @dataclass(frozen=True)
@@ -64,35 +75,43 @@ class Targets:
     """What the plan asks for. None means 'no opinion, leave as is'."""
 
     soc: float | None = None
-    charge_amps: int | None = None
+    charge_amps: float | None = None
     export: bool | None = None
     plan_age_s: float | None = None
 
 
 def soc_to_voltage(soc: float) -> int:
-    """Same mapping as add-on 1.x: 0 % = 42.00 V, 100 % = 58.80 V (0.01 V)."""
-    return int(round(soc / 100 * 1680 + 4200))
+    """Same mapping as add-on 1.x: integer %, 0 % = 42.00 V, 100 % = 58.80 V."""
+    return int(round(round(soc) / 100 * 1680 + 4200))
 
 
 class ControlFault(Exception):
     pass
 
 
+class Postponed(Exception):
+    pass
+
+
 class Controller:
     def __init__(self, inverter: Inverter, limits: ControlLimits, dry_run: bool = True,
-                 clock=time.monotonic):
-        if limits.max_charge_amps > HARD_MAX_CHARGE_A or limits.max_charge_amps < 0:
+                 clock=time.monotonic, notify=None):
+        if not 0 <= limits.max_charge_amps <= HARD_MAX_CHARGE_A:
             raise ValueError("max_charge_amps outside hard limit")
         if not 0 < limits.min_soc < limits.max_soc < 100:
-            raise ValueError("min_soc/max_soc invalid")
+            raise ValueError("min_soc must be below max_soc, both between 0 and 100")
         self.inv = inverter
         self.limits = limits
         self.dry_run = dry_run
         self.fault: str | None = None
         self._clock = clock
-        self._last_write: dict[int, float] = {}
+        self._notify = notify or (lambda msg: None)
+        self._applied: dict[int, int] = {}  # last value we confirmed per register
+        self._next_try: dict[int, float] = {}
+        self._failures: dict[int, int] = {}
         self._writes: deque[float] = deque()
         self._last_inputs_ok = clock()
+        self._bad_settings = 0
         self.last_action = "none"
 
     # -- public -------------------------------------------------------------
@@ -103,97 +122,138 @@ class Controller:
         now = self._clock()
         if targets is None:
             if now - self._last_inputs_ok > self.limits.inputs_max_age_s:
-                self._safe_state("inputs unavailable")
+                self.stop_export("Home Assistant inputs unavailable")
             return
         self._last_inputs_ok = now
-        try:
-            self._apply_work_mode(targets)
-            if targets.soc is not None:
-                self._apply_soc(targets.soc)
-            if targets.charge_amps is not None:
-                self._apply_amps(targets.charge_amps)
-        except ControlFault as err:
-            self._latch(str(err))
-        except InverterError as err:
-            # Communication problem: nothing was confirmed, try again next cycle.
-            log.warning("Control skipped this cycle: %s", err)
+        for step in (self._apply_work_mode, self._apply_soc, self._apply_amps):
+            try:
+                step(targets)
+            except Postponed:
+                pass
+            except ControlFault as err:
+                self._latch(str(err))
+                return
+            except InverterError as err:
+                # Communication problem: nothing confirmed, try again next cycle.
+                log.warning("Control step skipped: %s", err)
 
+    def stop_export(self, reason: str) -> None:
+        """Make sure the inverter is not selling from the battery."""
+        if not self.limits.allow_export_mode or self.dry_run:
+            return
+        if self._applied.get(REG_WORK_MODE) == WORK_MODE_ZERO_EXPORT:
+            return
+        log.warning("Switching off export mode: %s", reason)
+        try:
+            if self.inv.read_one(REG_WORK_MODE) != WORK_MODE_ZERO_EXPORT:
+                self.inv.write_one(REG_WORK_MODE, WORK_MODE_ZERO_EXPORT)
+            if self._read_until(REG_WORK_MODE, WORK_MODE_ZERO_EXPORT):
+                self._applied[REG_WORK_MODE] = WORK_MODE_ZERO_EXPORT
+        except InverterError as err:
+            log.error("Could not switch off export mode: %s", err)
+
+    # -- steps --------------------------------------------------------------
     def _apply_work_mode(self, t: Targets) -> None:
         if not self.limits.allow_export_mode:
-            # Export control disabled: never touch the work mode.
-            return
-        want_export = bool(t.export)
-        if want_export and (t.plan_age_s is None or t.plan_age_s > self.limits.plan_max_age_s):
-            log.warning("Export requested but plan is stale (%s s), keeping zero export",
-                        None if t.plan_age_s is None else int(t.plan_age_s))
-            want_export = False
-        self._write(REG_WORK_MODE, WORK_MODE_EXPORT if want_export else WORK_MODE_ZERO_EXPORT)
+            return  # never touch the work mode
+        export = bool(t.export)
+        age = t.plan_age_s
+        if export and (age is None or not -60 <= age <= self.limits.plan_max_age_s):
+            log.warning("Export requested but plan heartbeat is stale (%s s)", age)
+            export = False
+        self._set(REG_WORK_MODE, WORK_MODE_EXPORT if export else WORK_MODE_ZERO_EXPORT)
 
-    def _apply_soc(self, soc: float) -> None:
-        soc = min(max(float(soc), self.limits.min_soc), self.limits.max_soc)
+    def _apply_soc(self, t: Targets) -> None:
+        soc = t.soc
+        if soc is None:
+            return
+        if not (math.isfinite(soc) and self.limits.min_soc <= round(soc) <= self.limits.max_soc):
+            log.warning("Ignoring SOC target %s (allowed %s-%s)", soc,
+                        self.limits.min_soc, self.limits.max_soc)
+            return
         volt = soc_to_voltage(soc)
+        if self._applied.get(REG_TOU1_VOLTAGE) == volt:
+            return
         regs = self.inv.read(REG_BATTERY_FLOAT_V, REG_BATTERY_EMPTY_V)
         floor, ceiling = regs[REG_BATTERY_EMPTY_V], regs[REG_BATTERY_FLOAT_V]
         if not HARD_VOLTAGE_RANGE[0] <= floor < ceiling <= HARD_VOLTAGE_RANGE[1]:
-            raise ControlFault(f"battery voltage settings look wrong ({floor}/{ceiling})")
-        volt = min(max(volt, floor), ceiling)
-        self._write(REG_TOU1_VOLTAGE, volt)
+            self._bad_settings += 1
+            if self._bad_settings >= BAD_SETTINGS_BEFORE_FAULT:
+                raise ControlFault(f"battery voltage settings look wrong ({floor}/{ceiling})")
+            log.warning("Implausible battery settings %s/%s, skipping", floor, ceiling)
+            return
+        self._bad_settings = 0
+        self._set(REG_TOU1_VOLTAGE, min(max(volt, floor), ceiling))
 
-    def _apply_amps(self, amps: int) -> None:
-        amps = int(min(max(int(amps), 0), self.limits.max_charge_amps))
-        self._write(REG_MAX_CHARGE_A, amps)
+    def _apply_amps(self, t: Targets) -> None:
+        amps = t.charge_amps
+        if amps is None:
+            return
+        if not (math.isfinite(amps) and 0 <= amps <= self.limits.max_charge_amps):
+            log.warning("Ignoring charge current %s (allowed 0-%s)", amps,
+                        self.limits.max_charge_amps)
+            return
+        self._set(REG_MAX_CHARGE_A, int(amps))
 
     # -- internals ----------------------------------------------------------
-    def _write(self, reg: int, value: int) -> None:
+    def _set(self, reg: int, value: int) -> None:
         check = WRITABLE.get(reg)
-        if check is None or not check(value):
+        if check is None or not isinstance(value, int) or not check(value):
             raise ControlFault(f"refused write {reg}={value}")
-        current = self.inv.read_one(reg)
-        if current == value:
+        if self._applied.get(reg) == value:
             return
         now = self._clock()
-        if now - self._last_write.get(reg, -1e9) < MIN_SECONDS_BETWEEN_WRITES:
-            log.info("Rate limit: %s=%s postponed", reg, value)
+        if now < self._next_try.get(reg, 0):
+            raise Postponed
+        current = self.inv.read_one(reg)
+        if current == value:
+            self._applied[reg] = value
             return
         while self._writes and now - self._writes[0] > 3600:
             self._writes.popleft()
         if len(self._writes) >= MAX_WRITES_PER_HOUR:
-            raise ControlFault("too many writes in the last hour")
+            log.warning("Hourly write cap reached, %s=%s postponed", reg, value)
+            raise Postponed
+        self._writes.append(now)
+        self._next_try[reg] = now + MIN_SECONDS_BETWEEN_WRITES
         if self.dry_run:
             log.info("[dry run] would write %s: %s -> %s", reg, current, value)
-            self._last_write[reg] = now
+            self._applied[reg] = value
             self.last_action = f"dry run {reg}={value}"
             return
         log.info("Writing %s: %s -> %s", reg, current, value)
-        self.inv.write_one(reg, value)
-        self._last_write[reg] = now
-        self._writes.append(now)
-        readback = self.inv.read_one(reg)
-        if readback != value:
-            raise ControlFault(f"read back {reg}={readback}, expected {value}")
+        try:
+            self.inv.write_one(reg, value)
+        except InverterError as err:
+            fails = self._failures.get(reg, 0) + 1
+            self._failures[reg] = fails
+            self._next_try[reg] = now + min(3600, MIN_SECONDS_BETWEEN_WRITES * 2 ** fails)
+            log.warning("Write %s=%s failed (%s in a row): %s", reg, value, fails, err)
+            # The frame may still have arrived; the read below settles it.
+            if self._read_until(reg, value):
+                self._ok(reg, value)
+            return
+        if not self._read_until(reg, value):
+            raise ControlFault(f"read back of {reg} does not match {value}")
+        self._ok(reg, value)
+
+    def _ok(self, reg: int, value: int) -> None:
+        self._failures.pop(reg, None)
+        self._applied[reg] = value
         self.last_action = f"{reg}={value}"
 
-    def _safe_state(self, reason: str) -> None:
-        """Zero export and no grid charging. Only acts if not already safe."""
-        log.warning("Going to safe state: %s", reason)
-        try:
-            if self.limits.allow_export_mode:
-                self._write(REG_WORK_MODE, WORK_MODE_ZERO_EXPORT)
-            self._write(REG_MAX_CHARGE_A, 0)
-        except (ControlFault, InverterError) as err:
-            log.error("Could not reach safe state: %s", err)
+    def _read_until(self, reg: int, value: int) -> bool:
+        for _ in range(READBACK_TRIES):
+            try:
+                if self.inv.read_one(reg) == value:
+                    return True
+            except InverterError as err:
+                log.warning("Read back of %s failed: %s", reg, err)
+            time.sleep(0.5)
+        return False
 
     def _latch(self, reason: str) -> None:
         self.fault = reason
         log.error("CONTROL FAULT, writes disabled until restart: %s", reason)
-        # One attempt to leave the inverter safe, bypassing the rate limit.
-        if self.dry_run:
-            return
-        for reg, value in ((REG_WORK_MODE, WORK_MODE_ZERO_EXPORT), (REG_MAX_CHARGE_A, 0)):
-            if reg == REG_WORK_MODE and not self.limits.allow_export_mode:
-                continue
-            try:
-                if self.inv.read_one(reg) != value:
-                    self.inv.write_one(reg, value)
-            except Exception as err:  # noqa: BLE001
-                log.error("Safe-state write %s failed: %s", reg, err)
+        self._notify(f"Deye-styringen er stoppet: {reason}. Start add-on på nytt etter sjekk.")
+        self.stop_export("control fault")

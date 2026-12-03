@@ -1,0 +1,37 @@
+"""Run the real main loop against the simulated logger, then stop it with SIGTERM."""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from tests.fake_logger import FakeLogger
+
+
+def test_main_loop_runs_and_stops(tmp_path: Path):
+    fake = FakeLogger(42, {203: 5720, 204: 330, 205: 4500, 210: 0, 244: 2, 262: 5023})
+    opts = {
+        "ip": "127.0.0.1", "serialnumber": "42",  # 1.x style options are migrated
+        "inverters": [], "poll_interval": 10, "publish_sensors": False,
+        "control": {"enabled": True, "dry_run": True, "min_soc": 20, "max_soc": 90,
+                    "max_charge_amps": 40, "allow_export_mode": False,
+                    "plan_max_age_minutes": 15},
+        "dump_registers": "244",
+    }
+    (tmp_path / "options.json").write_text(json.dumps(opts))
+    env = {**os.environ, "CONFIG_PATH": str(tmp_path / "options.json"), "SUPERVISOR_TOKEN": "x"}
+    # point the 1.x-migrated inverter at the fake logger's port
+    env["DEYE_TEST_PORT"] = str(fake.port)
+    proc = subprocess.Popen([sys.executable, "-m", "app.main"], cwd=Path(__file__).parents[1],
+                            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    time.sleep(4)
+    proc.send_signal(signal.SIGTERM)
+    out, _ = proc.communicate(timeout=30)
+    fake.close()
+    assert proc.returncode == 0, out
+    assert "register 244 (0x00F4) = 2" in out
+    assert "Traceback" not in out
+    assert fake.writes == []

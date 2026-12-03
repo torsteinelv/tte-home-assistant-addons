@@ -29,12 +29,23 @@ Pluginen kan bare skrive tre registre:
 Sikringer:
 
 - Alt annet blir nektet i koden, uansett innstillinger.
-- Verdien leses før skriving (ingen skriving hvis den er lik) og leses
-  tilbake etterpå. Stemmer den ikke, stopper all skriving til pluginen
-  startes på nytt, og inverteren settes tilbake til nulleksport og 0 A.
-- Hvert register skrives høyst én gang i minuttet, og høyst 30 ganger i timen
-  totalt. Mer enn det regnes som en feil.
-- Når Home Assistant ikke svarer på 10 minutter: nulleksport og 0 A.
+- Ønsker utenfor lovlig område (eller tekst, uendelig, NaN) blir ignorert og
+  logget, aldri presset inn i området.
+- Et register skrives bare når ønsket endrer seg, som i 1.x. Endrer du noe på
+  inverteren selv, står det til planen ber om en ny verdi.
+- Verdien leses før skriving og leses tilbake etterpå (med nye forsøk ved en
+  forvrengt pakke). Stemmer den fortsatt ikke, stopper all skriving til
+  pluginen startes på nytt, salg fra batteriet slås av, og det kommer et
+  varsel i Home Assistant. Ladeinnstillingene røres ikke, så batteriet lades
+  fortsatt.
+- Urimelige batteriinnstillinger (203/205) hopper over runden; først tre
+  ganger på rad regnes som feil.
+- Hvert register skrives høyst én gang i minuttet og høyst 40 ganger i timen
+  totalt; over det blir skrivingen utsatt. Mislykkede forsøk telles og venter
+  stadig lenger.
+- Når Home Assistant ikke svarer på 10 minutter, når pluginen stopper eller
+  får en uventet feil: salg fra batteriet slås av. SOC og ladestrøm blir
+  stående.
 - Salg fra batteriet krever en fersk plan: `plan_entity` må være oppdatert de
   siste `plan_max_age_minutes`. Ellers går den tilbake til nulleksport.
 - `dry_run: true` logger bare hva som ville blitt skrevet.
@@ -43,7 +54,7 @@ Sikringer:
 
 | Innstilling | Standard | |
 |---|---|---|
-| `inverters` | | `name` (brukes i entity_id), `host`, `serial` (dataloggerens serienummer), `port` (8899), `control` |
+| `inverters` | (tom) | `name` (brukes i entity_id), `host`, `serial` (dataloggerens serienummer), `port` (8899), `control` |
 | `poll_interval` | 30 | Sekunder mellom hver lesing |
 | `publish_sensors` | false | Publiser sensorer via MQTT |
 | `control.enabled` | true | |
@@ -57,3 +68,9 @@ Sikringer:
 | `control.plan_entity` | `sensor.optim_status` | Hjerteslag fra EMHASS |
 | `control.plan_max_age_minutes` | 15 | |
 | `dump_registers` | | Bare lesing, f.eks. `140-180,244-285`, logges ved oppstart |
+
+## Oppgradering fra 1.x
+
+`ip` og `serialnumber` fra 1.x blir brukt som `inverter1` (med styring) så
+lenge `inverters` er tom. NB: `dry_run` er på som standard, så 2.0 skriver
+ingenting før den slås av.

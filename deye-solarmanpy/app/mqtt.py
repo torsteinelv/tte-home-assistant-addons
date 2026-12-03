@@ -18,10 +18,12 @@ DISCOVERY = "homeassistant"
 
 class Publisher:
     def __init__(self, host: str, port: int, username: str | None, password: str | None,
-                 client_id: str = PREFIX):
+                 client_id: str = PREFIX, tls: bool = False):
         self._client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=client_id)
         if username:
             self._client.username_pw_set(username, password)
+        if tls:
+            self._client.tls_set()
         self._client.will_set(f"{PREFIX}/status", "offline", qos=1, retain=True)
         self._client.on_connect = self._on_connect
         self._client.connect_async(host, port, keepalive=60)
@@ -36,7 +38,7 @@ class Publisher:
         else:
             log.error("MQTT connect failed: %s", reason)
 
-    def announce(self, name: str, serial: int, rmap: RegisterMap) -> None:
+    def announce(self, name: str, serial: int, rmap: RegisterMap, control: bool = False) -> None:
         """Send discovery config for one inverter (once per connection)."""
         if name in self._announced:
             return
@@ -54,8 +56,9 @@ class Publisher:
         extra = [
             ("connection", "Connection", None, None, "mdi:lan-connect"),
             ("last_update", "Last update", "timestamp", None, "mdi:clock-outline"),
-            ("control_status", "Control status", None, None, "mdi:shield-check"),
         ]
+        if control:
+            extra.append(("control_status", "Control status", None, None, "mdi:shield-check"))
         entries = [(d.key, d.name, d.device_class, d.unit, d.icon, d.state_class) for d in rmap.sensors]
         entries += [(k, n, dc, u, i, None) for k, n, dc, u, i in extra]
         for key, label, dclass, unit, icon, sclass in entries:
@@ -89,7 +92,9 @@ class Publisher:
         self._client.publish(f"{PREFIX}/{name}/availability",
                              "online" if online else "offline", qos=1, retain=True)
         if values:
-            self._client.publish(f"{PREFIX}/{name}/state", json.dumps(values), qos=0, retain=True)
+            # Only the latest reading matters; not retained so a restart never
+            # replays an old reading as current.
+            self._client.publish(f"{PREFIX}/{name}/state", json.dumps(values), qos=0, retain=False)
 
     def close(self) -> None:
         self._client.publish(f"{PREFIX}/status", "offline", qos=1, retain=True)

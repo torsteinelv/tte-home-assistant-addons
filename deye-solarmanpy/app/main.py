@@ -42,14 +42,42 @@ def parse_ranges(spec: str) -> list[tuple[int, int]]:
 def load_options() -> dict:
     opts = json.loads(OPTIONS.read_text())
     invs = opts.get("inverters") or []
+    if not invs and opts.get("ip") and opts.get("serialnumber"):
+        # Options from add-on 1.x: one inverter, controlled
+        log.warning("Using 1.x options ip/serialnumber; please move them to 'inverters'")
+        invs = [{"name": "inverter1", "host": opts["ip"], "serial": int(opts["serialnumber"]),
+                 "port": int(os.environ.get("DEYE_TEST_PORT", 8899)), "control": True}]
+        opts["inverters"] = invs
     if not invs:
         raise ValueError("no inverters configured")
+    ctrl = opts.get("control") or {}
+    if float(ctrl.get("min_soc", 20)) >= float(ctrl.get("max_soc", 90)):
+        raise ValueError("control.min_soc must be below control.max_soc")
     names = [i["name"] for i in invs]
     if len(set(names)) != len(names):
         raise ValueError("inverter names must be unique")
     if sum(1 for i in invs if i.get("control")) > 1:
         raise ValueError("only one inverter (the parallel master) may have control: true")
     return opts
+
+
+class SensorFilter:
+    """Drop glitches on total_increasing sensors (Energy dashboard spikes)."""
+
+    MAX_STEP = 50  # kWh between two polls
+
+    def __init__(self, rmap):
+        self._keys = {s.key for s in rmap.sensors if s.state_class == "total_increasing"}
+        self._last: dict[tuple[str, str], float] = {}
+
+    def apply(self, name: str, values: dict) -> None:
+        for key in self._keys & values.keys():
+            new, old = values[key], self._last.get((name, key))
+            if old is not None and not (old <= new <= old + self.MAX_STEP):
+                log.warning("%s %s: ignoring jump %s -> %s", name, key, old, new)
+                del values[key]
+                continue
+            self._last[(name, key)] = new
 
 
 def mqtt_service(token: str) -> dict:
@@ -89,12 +117,19 @@ def main() -> int:
                 log.error("dump_registers: %s", err)
 
     publisher = None
-    if opts.get("publish_sensors", False):
+    next_mqtt_try = 0.0
+
+    def connect_mqtt():
+        nonlocal publisher, next_mqtt_try
+        if publisher or not opts.get("publish_sensors", False) or time.monotonic() < next_mqtt_try:
+            return
         try:
             m = mqtt_service(token)
-            publisher = Publisher(m["host"], int(m["port"]), m.get("username"), m.get("password"))
-        except (requests.RequestException, KeyError) as err:
-            log.error("MQTT not available, sensors will not be published: %s", err)
+            publisher = Publisher(m["host"], int(m["port"]), m.get("username"), m.get("password"),
+                                  tls=bool(m.get("ssl")))
+        except (requests.RequestException, KeyError, ValueError) as err:
+            next_mqtt_try = time.monotonic() + 60
+            log.error("MQTT not available yet, retrying in 60 s: %s", err)
 
     controller = None
     ctrl = opts.get("control") or {}
@@ -107,7 +142,8 @@ def main() -> int:
             allow_export_mode=bool(ctrl.get("allow_export_mode", False)),
             plan_max_age_s=int(ctrl.get("plan_max_age_minutes", 15)) * 60,
         )
-        controller = Controller(master, limits, dry_run=bool(ctrl.get("dry_run", True)))
+        controller = Controller(master, limits, dry_run=bool(ctrl.get("dry_run", True)),
+                                notify=HomeAssistant(token).notify)
         log.info("Control on %s, dry_run=%s, export mode %s", master.name,
                  controller.dry_run, "allowed" if limits.allow_export_mode else "off")
     entities = {
@@ -117,42 +153,56 @@ def main() -> int:
         "plan": ctrl.get("plan_entity", "sensor.optim_status"),
     }
     ha = HomeAssistant(token)
+    sensor_filter = SensorFilter(rmap)
+    misses = {inv.name: 0 for inv in inverters}
 
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
+
+    def poll_one(inv: Inverter) -> None:
+        values: dict = {}
+        try:
+            regs: dict[int, int] = {}
+            for first, last in rmap.read_ranges:
+                regs.update(inv.read(first, last))
+            values = decode_all(rmap, regs)
+            sensor_filter.apply(inv.name, values)
+            values["last_update"] = datetime.now(timezone.utc).isoformat()
+            values["connection"] = "Connected"
+            misses[inv.name] = 0
+        except InverterError as err:
+            misses[inv.name] += 1
+            values = {"connection": "Disconnected"}
+            log.warning("Polling %s failed (%s in a row): %s", inv.name, misses[inv.name], err)
+        if controller and inv is master:
+            values["control_status"] = (f"fault: {controller.fault}" if controller.fault
+                                        else "dry run" if controller.dry_run else "active")
+        if publisher:
+            publisher.announce(inv.name, inv.cfg.serial, rmap, control=inv is master)
+            publisher.state(inv.name, values, online=misses[inv.name] < 3)
 
     poll = max(10, int(opts.get("poll_interval", 30)))
     control_every = 60
     next_control = 0.0
     while not stop.is_set():
         started = time.monotonic()
-        for inv in inverters:
-            values: dict = {}
-            online = True
-            try:
-                regs: dict[int, int] = {}
-                for first, last in rmap.read_ranges:
-                    regs.update(inv.read(first, last))
-                values = decode_all(rmap, regs)
-                values["last_update"] = datetime.now(timezone.utc).isoformat()
-                values["connection"] = "Connected"
-            except InverterError as err:
-                online = False
-                values = {"connection": "Disconnected"}
-                log.warning("Polling %s failed: %s", inv.name, err)
-            if controller and inv is master:
-                values["control_status"] = controller.fault and f"fault: {controller.fault}" or (
-                    "dry run" if controller.dry_run else "active")
-            if publisher:
-                publisher.announce(inv.name, inv.cfg.serial, rmap)
-                publisher.state(inv.name, values, online)
-        if controller and time.monotonic() >= next_control:
-            controller.apply(read_targets(ha, entities))
-            next_control = time.monotonic() + control_every
+        try:
+            connect_mqtt()
+            for inv in inverters:
+                poll_one(inv)
+            if controller and time.monotonic() >= next_control:
+                controller.apply(read_targets(ha, entities))
+                next_control = time.monotonic() + control_every
+        except Exception:  # noqa: BLE001 - keep running, never die silently
+            log.exception("Unexpected error in main loop")
+            if controller:
+                controller.stop_export("unexpected error")
         stop.wait(max(1.0, poll - (time.monotonic() - started)))
 
     log.info("Stopping")
+    if controller:
+        controller.stop_export("add-on stopping")
     if publisher:
         publisher.close()
     for inv in inverters:

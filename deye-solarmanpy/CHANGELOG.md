@@ -11,6 +11,8 @@
 - Signerte verdier regnes nå riktig (Solarman-integrasjonen var 1 av, f.eks.
   -98 W i stedet for -99 W).
 - Tokenet logges ikke.
+- 1.x-innstillingene `ip`/`serialnumber` blir tatt over. `dry_run` er på som
+  standard, så styringen står stille til den slås av.
 
 ## 1.0.11
 
