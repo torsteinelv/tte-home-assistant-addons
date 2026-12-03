@@ -50,6 +50,43 @@ Sikringer:
   siste `plan_max_age_minutes`. Ellers går den tilbake til nulleksport.
 - `dry_run: true` logger bare hva som ville blitt skrevet.
 
+## Kilde for målene
+
+`control.source` bestemmer hvor SOC-mål, ladestrøm og salg kommer fra:
+
+- `home_assistant`: leses fra `soc_entity`, `charge_amps_entity` og
+  `export_entity` (automasjoner/maler i Home Assistant regner dem ut).
+- `emhass`: add-on-en kjører optimeringen selv, uten automasjoner.
+
+Med `emhass` er delingen slik: add-on-en eier optimeringen og batteriet. Det
+som er spesielt for huset blir i Home Assistant som vanlige sensorer: prisen
+(`sensor.fastpris_kalkulert`, Nord Pool), solprognosen (Solcast) og per
+utsatt last (bil, bereder) en sensor med timer den trenger og en valgfri
+«kjør nå»-bryter (`emhass.deferrable_loads`). Styring av bilen selv er fortsatt
+en automasjon i Home Assistant som følger den publiserte planen.
+
+Slik går det:
+
+1. I bakgrunnen, hvert `emhass.interval_minutes`, leses batterispenningen fra
+   inverteren og sensorene over fra Home Assistant. Mangler priser (under 4
+   timer), solprognose eller timer for en last, optimeres det ikke den runden.
+   Prisene legges per kvarter etter tiden de gjelder for.
+2. `naive-mpc-optim` kjøres, og planen hentes fra `/api/v1/plan`. Den brukes
+   bare når `/api/v1/last-run` sier `ok`, kjøringen var en
+   `naive-mpc-optim`, og planen er fra etter forespørselen.
+3. Med `emhass.publish_prefix` publiseres planen også til Home Assistant
+   (`""` = vanlige navn som `sensor.p_batt_forecast`, `dev_` =
+   `sensor.dev_*`). Feiler publiseringen, brukes planen likevel.
+4. Hvert minutt regnes målene ut fra planens rad for nå (EMHASS kan starte
+   planen et halvt kvarter fram), med de samme reglene som før. Mangler verdier
+   i raden, eller er planen eldre enn 4 x `plan_max_age_minutes`, endres
+   ingenting. Salg krever en plan nyere enn `plan_max_age_minutes`.
+5. Urimelig batterispenning (utenfor 42-59,5 V) gjør at runden hoppes over.
+
+Fristen for utsatte laster er neste `emhass.deadline_hour` i Home Assistants
+tidssone (riktig også over midnatt og ved sommertid). Tidssonen hentes fra Home
+Assistant; før den er kjent optimeres det ikke.
+
 ## Innstillinger
 
 | Innstilling | Standard | |
@@ -67,6 +104,13 @@ Sikringer:
 | `control.export_entity` | | Entitet som er `on` når planen vil selge |
 | `control.plan_entity` | `sensor.soc_batt_forecast` | Hjerteslag fra EMHASS. Må være en sensor som får nytt tidsstempel ved hver publisering; `optim_status` står ofte uendret på «Optimal» og ser da gammel ut |
 | `control.plan_max_age_minutes` | 15 | |
+| `control.source` | `home_assistant` | `home_assistant` eller `emhass` |
+| `emhass.url` | | F.eks. `http://10.10.0.29` |
+| `emhass.publish_prefix` | (av) | Publiser planen som `sensor.<prefix>*`; `""` = vanlige navn |
+| `emhass.deferrable_loads` | bereder + bil | Liste med `hours_entity` og valgfri `rush_entity` |
+| `emhass.interval_minutes` | 5 | |
+| `emhass.deadline_hour` | 8 | Frist for utsatte laster (Tesla, bereder) |
+| `emhass.soc_final` | 0.5 | |
 | `dump_registers` | | Bare lesing, f.eks. `140-180,244-285`, logges ved oppstart |
 
 ## Forhold til deye-solarmanpy

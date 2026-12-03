@@ -29,6 +29,11 @@ class HomeAssistant:
         r.raise_for_status()
         return r.json()
 
+    def config(self) -> dict:
+        r = self._s.get(f"{self._base}/config", timeout=10)
+        r.raise_for_status()
+        return r.json()
+
     def notify(self, message: str) -> None:
         try:
             self._s.post(f"{self._base}/services/persistent_notification/create",
