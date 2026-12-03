@@ -1,0 +1,315 @@
+import math
+
+import pytest
+
+from app import control as c
+from app.control import ControlLimits, Controller, Targets
+from app.inverter import InverterError
+
+
+class FakeInverter:
+    def __init__(self, regs=None, corrupt=None, fail_reads=False, fail_writes=False):
+        self.fail_writes = fail_writes
+        self.regs = {203: 5720, 204: 330, 205: 4500, 210: 0, 244: 2, 262: 5023, **(regs or {})}
+        self.writes = []
+        self.corrupt = corrupt or {}
+        self.fail_reads = fail_reads
+
+    def read(self, first, last):
+        if self.fail_reads:
+            raise InverterError("offline")
+        return {r: self.regs[r] for r in range(first, last + 1)}
+
+    def read_one(self, r):
+        return self.read(r, r)[r]
+
+    def write_one(self, r, v):
+        self.writes.append((r, v))
+        if self.fail_writes:
+            raise InverterError("timeout")
+        self.regs[r] = self.corrupt.get(r, v)
+
+
+class Clock:
+    t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+def ctl(inv, dry_run=False, **lim):
+    clock = Clock()
+    return Controller(inv, ControlLimits(**lim), dry_run=dry_run, clock=clock), clock
+
+
+def test_soc_and_amps_written_and_verified():
+    inv = FakeInverter()
+    con, _ = ctl(inv)
+    con.apply(Targets(soc=60, charge_amps=8))
+    assert inv.writes == [(262, c.soc_to_voltage(60)), (210, 8)]
+    assert con.fault is None
+
+
+def test_no_write_when_unchanged():
+    inv = FakeInverter()
+    con, _ = ctl(inv)
+    con.apply(Targets(soc=49, charge_amps=0))  # 49 % == 5023 already
+    assert inv.writes == []
+
+
+
+def test_voltage_never_above_battery_float():
+    inv = FakeInverter({203: 5500})
+    con, _ = ctl(inv)
+    con.apply(Targets(soc=90))
+    assert inv.writes == [(262, 5500)]
+
+
+
+def test_readback_mismatch_latches_and_stops_writes():
+    inv = FakeInverter(corrupt={210: 17})
+    con, clock = ctl(inv)
+    con.apply(Targets(charge_amps=8))
+    assert con.fault and "read back" in con.fault
+    n = len(inv.writes)
+    clock.t += 3600
+    con.apply(Targets(charge_amps=5, soc=60))
+    assert len(inv.writes) == n
+
+
+def test_rate_limit_per_register():
+    inv = FakeInverter()
+    con, clock = ctl(inv)
+    con.apply(Targets(charge_amps=8))
+    con.apply(Targets(charge_amps=9))
+    assert inv.writes == [(210, 8)]
+    clock.t += 61
+    con.apply(Targets(charge_amps=9))
+    assert inv.writes[-1] == (210, 9)
+
+
+
+def test_dry_run_never_writes():
+    inv = FakeInverter()
+    con, _ = ctl(inv, dry_run=True, allow_export_mode=True)
+    con.apply(Targets(soc=70, charge_amps=10, export=True, plan_age_s=10))
+    assert inv.writes == []
+
+
+def test_export_mode_off_never_touches_244():
+    inv = FakeInverter({244: 0})
+    con, _ = ctl(inv)
+    con.apply(Targets(export=False, charge_amps=0))
+    assert all(r != 244 for r, _ in inv.writes)
+
+
+def test_export_needs_fresh_plan():
+    inv = FakeInverter()
+    con, clock = ctl(inv, allow_export_mode=True)
+    con.apply(Targets(export=True, plan_age_s=3600))
+    assert inv.writes == []  # stays zero export (already 2)
+    con.apply(Targets(export=True, plan_age_s=30))
+    assert inv.writes == [(244, 0)]
+    clock.t += 61
+    con.apply(Targets(export=True, plan_age_s=3600))
+    assert inv.writes[-1] == (244, 2)
+
+
+
+def test_comm_error_does_not_fault():
+    inv = FakeInverter(fail_reads=True)
+    con, _ = ctl(inv)
+    con.apply(Targets(charge_amps=8))
+    assert con.fault is None and inv.writes == []
+
+
+
+def test_invalid_limits_rejected():
+    with pytest.raises(ValueError):
+        Controller(FakeInverter(), ControlLimits(max_charge_amps=41))
+    with pytest.raises(ValueError):
+        Controller(FakeInverter(), ControlLimits(min_soc=90, max_soc=20))
+
+
+
+@pytest.fixture(autouse=True)
+def no_sleep(monkeypatch):
+    monkeypatch.setattr(c.time, "sleep", lambda s: None)
+
+
+def test_out_of_range_targets_are_ignored_not_clamped():
+    inv = FakeInverter()
+    con, _ = ctl(inv, max_charge_amps=20)
+    for soc in (0, 5, 100, math.inf, -math.inf, math.nan):
+        con.apply(Targets(soc=soc))
+    for amps in (-3, 21, 1e9, math.inf, math.nan):
+        con.apply(Targets(charge_amps=amps))
+    assert inv.writes == []
+    assert con.fault is None
+
+
+def test_soc_rounded_like_old_script():
+    assert c.soc_to_voltage(55.5) == 5141  # old: round(55.5)=56 -> 5141
+
+
+def test_voltage_never_above_battery_float_or_below_empty():
+    inv = FakeInverter({203: 5500, 205: 5300})
+    con, clock = ctl(inv)
+    con.apply(Targets(soc=90))
+    assert inv.writes == [(262, 5500)]
+    clock.t += 61
+    con.apply(Targets(soc=20))
+    assert inv.writes[-1] == (262, 5300)
+
+
+def test_one_bad_settings_read_is_not_a_fault():
+    inv = FakeInverter({203: 0, 210: 30})
+    con, clock = ctl(inv)
+    con.apply(Targets(soc=50, charge_amps=30))
+    assert con.fault is None and inv.writes == []
+    inv.regs[203] = 5720
+    clock.t += 61
+    con.apply(Targets(soc=50))
+    assert inv.writes == [(262, c.soc_to_voltage(50))]
+
+
+def test_repeated_bad_settings_fault_but_charging_untouched():
+    inv = FakeInverter({203: 9999, 210: 30})
+    con, clock = ctl(inv)
+    for _ in range(c.BAD_SETTINGS_BEFORE_FAULT):
+        clock.t += 61
+        con.apply(Targets(soc=50))
+    assert con.fault and "voltage" in con.fault
+    assert inv.regs[210] == 30 and all(r != 262 for r, _ in inv.writes)
+
+
+def test_fault_switches_export_off_but_keeps_charging():
+    inv = FakeInverter({244: 0, 210: 30}, corrupt={262: 4900})
+    con, _ = ctl(inv, allow_export_mode=True)
+    con._applied[244] = 0
+    con.apply(Targets(soc=60, export=None))
+    assert con.fault
+    assert inv.regs[244] == 2 and inv.regs[210] == 30
+
+
+def test_single_garbled_readback_is_tolerated():
+    inv = FakeInverter()
+    reads = {"n": 0}
+    orig = inv.read
+
+    def flaky(first, last):
+        out = orig(first, last)
+        if first == last == 210 and inv.writes:
+            reads["n"] += 1
+            if reads["n"] == 1:
+                out = {210: 999}
+        return out
+    inv.read = flaky
+    con, _ = ctl(inv)
+    con.apply(Targets(charge_amps=8))
+    assert con.fault is None and inv.regs[210] == 8
+
+
+def test_hourly_cap_postpones_without_fault():
+    inv = FakeInverter()
+    con, clock = ctl(inv)
+    for i in range(c.MAX_WRITES_PER_HOUR + 10):
+        clock.t += 61
+        con.apply(Targets(charge_amps=i % 2 + 1))
+    assert con.fault is None
+    assert len(inv.writes) == c.MAX_WRITES_PER_HOUR
+
+
+def test_dry_run_counts_toward_cap():
+    inv = FakeInverter()
+    con, clock = ctl(inv, dry_run=True)
+    for i in range(c.MAX_WRITES_PER_HOUR + 10):
+        clock.t += 61
+        con.apply(Targets(charge_amps=i % 2 + 1))
+    assert len(con._writes) == c.MAX_WRITES_PER_HOUR and inv.writes == []
+
+
+def test_failed_writes_back_off():
+    inv = FakeInverter(fail_writes=True)
+    con, clock = ctl(inv)
+    for _ in range(30):
+        clock.t += 61
+        con.apply(Targets(charge_amps=8))
+    assert 3 <= len(inv.writes) <= 6
+    assert con.fault is None
+
+
+def test_manual_change_is_not_reverted_until_target_changes():
+    inv = FakeInverter()
+    con, clock = ctl(inv)
+    con.apply(Targets(charge_amps=8))
+    inv.regs[210] = 0  # changed on the panel
+    clock.t += 61
+    con.apply(Targets(charge_amps=8))
+    assert inv.regs[210] == 0
+    clock.t += 61
+    con.apply(Targets(charge_amps=9))
+    assert inv.regs[210] == 9
+
+
+def test_inputs_lost_only_switches_export_off():
+    inv = FakeInverter({210: 8, 244: 0})
+    con, clock = ctl(inv, allow_export_mode=True)
+    con.apply(None)
+    assert inv.writes == []
+    clock.t += 700
+    con.apply(None)
+    assert inv.writes == [(244, 2)] and inv.regs[210] == 8
+
+
+def test_future_plan_timestamp_is_stale():
+    inv = FakeInverter()
+    con, _ = ctl(inv, allow_export_mode=True)
+    con.apply(Targets(export=True, plan_age_s=-3600))
+    assert inv.writes == []
+
+
+def test_refuses_unknown_register_and_values():
+    con, _ = ctl(FakeInverter())
+    for reg, val in ((100, 1), (244, 1), (210, 41), (262, 6000), (262, 50.5)):
+        with pytest.raises(c.ControlFault):
+            con._set(reg, val)
+
+
+def test_comm_drop_during_readback_is_not_a_fault():
+    inv = FakeInverter()
+    orig = inv.read
+    state = {"broken": False}
+
+    def read(first, last):
+        if state["broken"]:
+            raise InverterError("waiting before reconnect")
+        return orig(first, last)
+    inv.read = read
+    real_write = inv.write_one
+
+    def write(r, v):
+        real_write(r, v)
+        state["broken"] = True
+    inv.write_one = write
+    con, clock = ctl(inv)
+    con.apply(Targets(charge_amps=8))
+    assert con.fault is None
+    state["broken"] = False
+    clock.t += 61
+    con.apply(Targets(charge_amps=8))
+    assert con._applied.get(210) == 8 and len(inv.writes) == 1
+
+
+def test_stop_export_retried_while_faulted():
+    inv = FakeInverter({244: 0}, corrupt={262: 4900})
+    con, clock = ctl(inv, allow_export_mode=True)
+    con._applied[244] = 0
+    real_write = inv.write_one
+    inv.write_one = lambda r, v: (_ for _ in ()).throw(InverterError("down")) if r == 244 else real_write(r, v)
+    con.apply(Targets(soc=60))
+    assert con.fault and inv.regs[244] == 0
+    inv.write_one = real_write
+    clock.t += 61
+    con.apply(Targets(soc=60))
+    assert inv.regs[244] == 2

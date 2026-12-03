@@ -1,0 +1,55 @@
+name: "Deye EMHASS"
+description: "Reads Deye hybrid inverters (Solarman V5) and controls the battery from EMHASS, with hard safety limits"
+version: "2.0.0"
+slug: "deye-emhass"
+url: "https://github.com/torsteinelv/tte-home-assistant-addons/tree/main/deye-emhass"
+init: false
+arch:
+  - aarch64
+  - amd64
+homeassistant_api: true
+hassio_api: true
+services:
+  - mqtt:want
+options:
+  inverters: []
+  poll_interval: 30
+  publish_sensors: false
+  control:
+    enabled: true
+    dry_run: true
+    min_soc: 20
+    max_soc: 90
+    max_charge_amps: 40
+    allow_export_mode: false
+    soc_entity: input_text.emhass_deye_set_soc
+    charge_amps_entity: input_text.emhass_deye_charge_amps
+    export_entity: ""
+    plan_entity: sensor.optim_status
+    plan_max_age_minutes: 15
+  dump_registers: ""
+schema:
+  inverters:
+    - name: "match(^[a-z][a-z0-9_]{0,30}$)"
+      host: str
+      serial: int(1,)
+      port: "port?"
+      control: "bool?"
+  poll_interval: "int(10,600)"
+  publish_sensors: bool
+  control:
+    enabled: bool
+    dry_run: bool
+    min_soc: "float(10,50)"
+    max_soc: "float(50,95)"
+    max_charge_amps: "int(0,40)"
+    allow_export_mode: bool
+    soc_entity: "str?"
+    charge_amps_entity: "str?"
+    export_entity: "str?"
+    plan_entity: "str?"
+    plan_max_age_minutes: "int(5,60)"
+  dump_registers: "str?"
+  # 1.x options, migrated to inverters[0] when inverters is empty
+  ip: "str?"
+  serialnumber: "str?"
