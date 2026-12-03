@@ -145,6 +145,7 @@ def test_targets_export_and_rest():
 def test_targets_low_soc_and_grid_down():
     plan, now = plan_with([{"P_batt": 500, "P_grid": 0, "SOC_opt": 0.25}])
     assert (T(plan, now, soc=25).soc, T(plan, now, soc=25).charge_amps) == (30, 40)
+    plan, now = plan_with([{"P_batt": 0, "P_grid": 900, "SOC_opt": 0.6}])
     assert T(plan, now, soc=60, vg=0).charge_amps == 40
 
 
@@ -274,11 +275,15 @@ def test_worker_skips_on_implausible_voltage(server):
     assert w.refresh() is False and FakeEmhass.calls == []
 
 
-def test_grid_zero_means_self_use_even_when_plan_charges_from_sun():
-    for p_batt in (-2500, 0, 1500):  # sun charging, idle, covering the load
-        plan, now = plan_with([{"P_batt": p_batt, "P_grid": 40, "SOC_opt": 0.8}])
+def test_not_buying_means_self_use_with_full_charge_current():
+    # sun charging, idle, covering the load, and solar export without battery
+    for p_batt, p_grid in ((-2500, 40), (0, 0), (1500, 0), (0, -2000), (-1000, -800)):
+        plan, now = plan_with([{"P_batt": p_batt, "P_grid": p_grid, "SOC_opt": 0.8}])
         t = T(plan, now, soc=60)
-        assert (t.soc, t.charge_amps, t.export) == (30, 0, False), p_batt
+        # 40 A so PV can charge (register 210 limits PV charging too)
+        assert (t.soc, t.charge_amps, t.export) == (30, 40, False), (p_batt, p_grid)
+    plan, now = plan_with([{"P_batt": 0, "P_grid": 0, "SOC_opt": 0.8}])
+    assert targets_from_plan(plan, now, 60, 50, 230, 900, max_amps=20).charge_amps == 20
 
 
 def test_hold_only_when_buying_from_grid():

@@ -335,7 +335,8 @@ def main() -> int:
                 return
             controller.apply(targets_from_plan(worker.plan, datetime.now(timezone.utc), soc,
                                                vb, vg,
-                                               controller.limits.plan_max_age_s))
+                                               controller.limits.plan_max_age_s,
+                                               controller.limits.max_charge_amps))
 
     while not stop.is_set():
         started = time.monotonic()

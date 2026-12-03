@@ -34,7 +34,7 @@ MIN_PRICE_STEPS = 16  # refuse to optimise with less than 4 h of real prices
 BATTERY_V_RANGE = (38.0, 59.5)  # 14S: 2.7-4.25 V per cell; below 42 V counts as 0 %
 MIN_PV_STEPS = 8  # 4 h of future PV forecast
 TIMEOUT = (5, 180)  # connect, read
-GRID_IDLE_W = 100  # plan grid power within this counts as "zero"
+GRID_IDLE_W = 100  # plan grid import up to this counts as "not buying"
 
 
 class InputError(ValueError):
@@ -331,7 +331,7 @@ def _round(x: float) -> int:
 
 def targets_from_plan(plan: Plan | None, now: datetime, soc_pct: float | None,
                       battery_v: float | None, grid_v: float | None,
-                      max_age_s: float) -> Targets | None:
+                      max_age_s: float, max_amps: int = 40) -> Targets | None:
     """Turn the plan row for now into targets (rules below and in DOCS.md).
 
     None means "inputs failed" (controller goes safe after a while); a Targets
@@ -353,24 +353,27 @@ def targets_from_plan(plan: Plan | None, now: datetime, soc_pct: float | None,
         log.warning("Plan row at %s is missing values", row.get("timestamp"))
         return Targets(plan_age_s=age)
     plan_soc = soc_opt * 100
-    grid_idle = abs(p_grid) <= GRID_IDLE_W
+    not_buying = p_grid <= GRID_IDLE_W
 
     # Rules, first match wins (see DOCS.md):
     if soc_pct < 30:                              # rescue
-        soc, amps, export = 30, 40, False
+        soc, amps, export = 30, max_amps, False
     elif p_batt > 100 and p_grid < -100:          # selling from the battery
         soc, amps, export = max(plan_soc, 30), 0, True
-    elif grid_idle:                               # self use: let the inverter balance
-        soc, amps, export = 30, 0, False          # (zero export covers load, PV charges)
+    elif not_buying:                              # self use: the inverter balances itself
+        # Zero export covers the load from the battery and charges from PV. The
+        # charge current (register 210) limits PV charging too, so it is set to
+        # the maximum; with the target at 30 % there is no charging from the grid.
+        soc, amps, export = 30, max_amps, False
     elif p_batt < -10:                            # buying power to charge the battery
         soc = max(plan_soc, soc_pct, 30)
-        amps, export = min(abs(p_batt) / battery_v / 2, 40), False  # two inverters
+        amps, export = min(abs(p_batt) / battery_v / 2, max_amps), False  # two inverters
     elif p_batt > 10:                             # battery helps while still buying
         soc, amps, export = max(plan_soc, 30), 0, False
     else:                                         # hold the battery for later
         soc, amps, export = max(soc_pct, 30), 0, False
     if grid_v is not None and grid_v < 50:        # grid down: charge what we can
-        amps = 40
+        amps = max_amps
 
     return Targets(
         soc=float(_round(soc)),

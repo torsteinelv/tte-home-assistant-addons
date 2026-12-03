@@ -84,18 +84,23 @@ Slik går det:
 
    | Planen | SOC-mål | Ladestrøm | Salg |
    |---|---|---|---|
-   | SOC under 30 % | 30 % | 40 A | nei |
-   | batteri ut, nett ut | planens | 0 | ja |
-   | nett rundt 0 (±100 W) | 30 % | 0 | nei |
+   | SOC under 30 % | 30 % | maks | nei |
+   | batteri ut, nett ut (selger) | planens | 0 | ja |
+   | nett kjøper ikke (≤ 100 W) | 30 % | maks | nei |
    | batteri lader, nett kjøper | max(planens, nå) | effekt / spenning / 2 | nei |
    | batteri ut, nett kjøper | planens | 0 | nei |
    | batteri hviler, nett kjøper | nåværende (låst) | 0 | nei |
 
-   «Nett rundt 0» betyr at planen klarer seg selv: målet går ned til 30 % og
-   inverteren dekker forbruket fra batteriet og lader med overskuddssol i
-   nulleksport, også når planen viser lading fra sol. Låsing skjer bare når
-   planen kjøper strøm og vil spare batteriet til senere. Faller nettet ut,
-   lades det med 40 A.
+   Utgangspunktet er at inverteren styrer selv: når planen ikke kjøper strøm,
+   går målet ned til 30 % og inverteren dekker forbruket fra batteriet og lader
+   med sol i nulleksport. Ladestrømmen (register 210) begrenser også lading
+   fra sol, så den står på maks her; med målet på 30 % lades det ikke fra
+   nettet. EMHASS griper bare inn for å lade fra nettet i billige timer, selge
+   i dyre timer, eller spare batteriet når det kjøpes strøm (vinter). Faller
+   nettet ut, lades det med maks strøm. Dette er reglene fra den gamle
+   Node-RED-flyten («Oppdater status») kombinert med automasjonen «EMHASS: Styr
+   Deye Inverter».
+
 5. Urimelig batterispenning (utenfor 42-59,5 V) gjør at runden hoppes over.
 
 Fristen for utsatte laster er neste `emhass.deadline_hour` i Home Assistants
