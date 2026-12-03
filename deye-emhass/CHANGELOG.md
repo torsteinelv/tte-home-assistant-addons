@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.5.0
+
+- «Grid»-lading av var ikke nok, Deye solgte fortsatt ikke fra batteriet.
+  «Grid Peak Shaving» (bit 8 i register 280) slås nå også av mens den
+  selger, og på igjen etterpå. Salg starter først når begge er bekreftet av.
+- Et vanlig salgsstopp slår bare på igjen det pluginen selv slo av. Alt
+  slås på igjen bare når salgsmodus blir funnet uten at pluginen satte den
+  (krasj).
+
 ## 2.4.0
 
 - Salg fra batteriet virket ikke: i Selling First dekket Deye bare sin egen

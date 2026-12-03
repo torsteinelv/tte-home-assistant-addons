@@ -21,12 +21,13 @@ Safety rules (hard-coded, options can only make them stricter):
 * Export mode (selling from the battery) needs allow_export_mode and a fresh
   plan heartbeat. It is switched off when the plan or Home Assistant goes
   away, on a fault, and when the add-on stops.
-* While selling, "Grid charge" in time-of-use slot 1 (bit 0 of register 274)
-  is switched off: with it on, Selling First only covers the inverter's own
-  load output and sells nothing. Only that one bit may ever change; it is
+* While selling, two settings that stop the battery from selling are switched
+  off: "Grid charge" in time-of-use slot 1 (bit 0 of register 274) and
+  "Grid Peak Shaving" (bit 8 of register 280). Only those bits may ever
+  change. Selling starts only when both are confirmed off, and they are
   switched back on whenever export mode is switched off (when selling stops,
   on stop or fault, and when export mode is found on at start-up after a
-  crash), so charging from the grid works as before.
+  crash), so grid charging and peak shaving work as before.
 * dry_run logs what would be written and writes nothing.
 """
 
@@ -49,6 +50,13 @@ REG_WORK_MODE = 244  # 0 = selling first, 2 = zero export to CT
 REG_TOU1_VOLTAGE = 262  # 0.01 V, time-of-use slot 1 battery target
 REG_TOU1_FLAGS = 274  # time-of-use slot 1: bit 0 grid charge, bit 2 gen charge
 GRID_CHARGE_BIT = 0x01
+REG_SPECIAL_FUNCTIONS = 280  # bit 8: grid peak shaving (single-phase hybrids)
+PEAK_SHAVING_BIT = 0x0100
+# Bits switched off while selling (and back on afterwards), per register
+SELL_CLEAR_BITS = {
+    REG_TOU1_FLAGS: GRID_CHARGE_BIT,
+    REG_SPECIAL_FUNCTIONS: PEAK_SHAVING_BIT,
+}
 
 WORK_MODE_EXPORT = 0
 WORK_MODE_ZERO_EXPORT = 2
@@ -60,8 +68,10 @@ WRITABLE = {
     REG_MAX_CHARGE_A: lambda v: 0 <= v <= HARD_MAX_CHARGE_A,
     REG_TOU1_VOLTAGE: lambda v: HARD_VOLTAGE_RANGE[0] <= v <= HARD_VOLTAGE_RANGE[1],
     REG_WORK_MODE: lambda v: v in (WORK_MODE_EXPORT, WORK_MODE_ZERO_EXPORT),
-    # Further restricted in _set: may only differ from the live value in bit 0.
+    # Further restricted in _set: may only differ from the live value in the
+    # bit from SELL_CLEAR_BITS.
     REG_TOU1_FLAGS: lambda v: 0 <= v <= 0xFF,
+    REG_SPECIAL_FUNCTIONS: lambda v: 0 <= v <= 0xFFFF,
 }
 
 MIN_SECONDS_BETWEEN_WRITES = 60
@@ -122,9 +132,9 @@ class Controller:
         self._writes: deque[float] = deque()
         self._last_inputs_ok = clock()
         self._bad_settings = 0
-        # True while grid charge may be off because of us (also set when export
-        # mode is found on, e.g. after a crash in the middle of selling).
-        self._grid_charge_cleared = False
+        # Registers whose sell bit may be off because of us (also all of them
+        # when export mode is found on, e.g. after a crash while selling).
+        self._cleared: set[int] = set()
         self.last_action = "none"
 
     # -- public -------------------------------------------------------------
@@ -145,9 +155,9 @@ class Controller:
         # Selling: grid charge off and SOC floor first, then switch to export.
         # Otherwise stop export first, then grid charge back on.
         targets.export = self._want_export(targets)
-        steps = (self._apply_grid_charge, self._apply_soc, self._apply_work_mode,
+        steps = (self._apply_sell_bits, self._apply_soc, self._apply_work_mode,
                  self._apply_amps) if targets.export \
-            else (self._apply_work_mode, self._apply_grid_charge, self._apply_soc,
+            else (self._apply_work_mode, self._apply_sell_bits, self._apply_soc,
                   self._apply_amps)
         for step in steps:
             try:
@@ -174,15 +184,18 @@ class Controller:
             try:
                 if self.inv.read_one(REG_WORK_MODE) == WORK_MODE_ZERO_EXPORT:
                     self._applied[REG_WORK_MODE] = WORK_MODE_ZERO_EXPORT
-                    self._restore_grid_charge(reason)
+                    self._restore_sell_bits(reason)
                     return True
                 log.warning("Switching off export mode: %s", reason)
-                self._grid_charge_cleared = True
+                if self._applied.get(REG_WORK_MODE) != WORK_MODE_EXPORT:
+                    # Export mode we did not set (crash while selling): the
+                    # sell bits may be off too, so restore all of them.
+                    self._cleared = set(SELL_CLEAR_BITS)
                 self.inv.write_one(REG_WORK_MODE, WORK_MODE_ZERO_EXPORT)
                 if self._read_until(REG_WORK_MODE, WORK_MODE_ZERO_EXPORT) is True:
                     self._applied[REG_WORK_MODE] = WORK_MODE_ZERO_EXPORT
                     self.last_action = "244=2"
-                    self._restore_grid_charge(reason)
+                    self._restore_sell_bits(reason)
                     return True
             except InverterError as err:
                 log.error("Could not switch off export mode (try %s): %s", attempt + 1, err)
@@ -192,24 +205,25 @@ class Controller:
             time.sleep(1)
         return False
 
-    def _restore_grid_charge(self, reason: str) -> None:
-        """Best effort: switch grid charge back on if we switched it off."""
-        if not self._grid_charge_cleared:
-            return
-        try:
-            current = self.inv.read_one(REG_TOU1_FLAGS)
-            if not current & GRID_CHARGE_BIT:
-                value = current | GRID_CHARGE_BIT
-                log.warning("Switching grid charge back on (%s): %s -> %s", reason, current, value)
-                self.inv.write_one(REG_TOU1_FLAGS, value)
-                if self._read_until(REG_TOU1_FLAGS, value) is not True:
-                    log.error("Grid charge not confirmed back on, retrying later")
-                    return
-                current = value
-            self._applied[REG_TOU1_FLAGS] = current
-            self._grid_charge_cleared = False
-        except InverterError as err:
-            log.error("Could not switch grid charge back on: %s", err)
+    def _restore_sell_bits(self, reason: str) -> None:
+        """Best effort: switch the sell bits back on where we switched them off."""
+        for reg in sorted(self._cleared):
+            bit = SELL_CLEAR_BITS[reg]
+            try:
+                current = self.inv.read_one(reg)
+                if not current & bit:
+                    value = current | bit
+                    log.warning("Switching %s bit 0x%X back on (%s): %s -> %s",
+                                reg, bit, reason, current, value)
+                    self.inv.write_one(reg, value)
+                    if self._read_until(reg, value) is not True:
+                        log.error("%s not confirmed back on, retrying later", reg)
+                        continue
+                    current = value
+                self._applied[reg] = current
+                self._cleared.discard(reg)
+            except InverterError as err:
+                log.error("Could not switch %s back on: %s", reg, err)
 
     # -- steps --------------------------------------------------------------
     def _want_export(self, t: Targets) -> bool:
@@ -224,27 +238,35 @@ class Controller:
             return False
         return True
 
-    def _apply_grid_charge(self, t: Targets) -> None:
+    def _apply_sell_bits(self, t: Targets) -> None:
         if not self.limits.allow_export_mode:
-            return  # never touch time-of-use flags
-        if t.export:
-            current = self.inv.read_one(REG_TOU1_FLAGS)
-            if current & GRID_CHARGE_BIT:
-                self._grid_charge_cleared = True
-                self._set(REG_TOU1_FLAGS, current & ~GRID_CHARGE_BIT)
-            else:
-                self._applied[REG_TOU1_FLAGS] = current
-        else:
-            self._restore_grid_charge("plan does not sell")
+            return  # never touch these settings
+        if not t.export:
+            self._restore_sell_bits("plan does not sell")
+            return
+        for reg, bit in SELL_CLEAR_BITS.items():
+            try:
+                current = self.inv.read_one(reg)
+                if current & bit:
+                    self._cleared.add(reg)
+                    self._set(reg, current & ~bit)
+                else:
+                    self._applied[reg] = current
+            except Postponed:
+                pass
+
+    def _sell_bits_off(self) -> bool:
+        return all(reg in self._applied and not self._applied[reg] & bit
+                   for reg, bit in SELL_CLEAR_BITS.items())
 
     def _apply_work_mode(self, t: Targets) -> None:
         if not self.limits.allow_export_mode:
             return  # never touch the work mode
         export = bool(t.export)
-        if export and self._applied.get(REG_TOU1_FLAGS, GRID_CHARGE_BIT) & GRID_CHARGE_BIT:
-            # Grid charge not confirmed off (postponed, failed or comm error):
-            # selling would not work anyway, so wait.
-            log.warning("Grid charge not confirmed off yet, export waits")
+        if export and not self._sell_bits_off():
+            # Grid charge / peak shaving not confirmed off (postponed, failed or
+            # comm error): selling would not work anyway, so wait.
+            log.warning("Grid charge / peak shaving not confirmed off yet, export waits")
             export = False
         if not export:
             # Safe direction: checked every cycle, no rate limit, cap or back-off.
@@ -301,8 +323,9 @@ class Controller:
         if now < self._next_try.get(reg, 0):
             raise Postponed
         current = self.inv.read_one(reg)
-        if reg == REG_TOU1_FLAGS and (current ^ value) & ~GRID_CHARGE_BIT:
-            raise ControlFault(f"refused write {reg}={value}: only grid charge may change")
+        if reg in SELL_CLEAR_BITS and (current ^ value) & ~SELL_CLEAR_BITS[reg]:
+            raise ControlFault(f"refused write {reg}={value}: only bit "
+                               f"0x{SELL_CLEAR_BITS[reg]:X} may change")
         if current == value:
             self._ok(reg, value)
             return

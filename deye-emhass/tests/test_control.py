@@ -10,7 +10,7 @@ from app.inverter import InverterError
 class FakeInverter:
     def __init__(self, regs=None, corrupt=None, fail_reads=False, fail_writes=False):
         self.fail_writes = fail_writes
-        self.regs = {203: 5720, 204: 330, 205: 4500, 210: 0, 244: 2, 262: 5023, 274: 5, **(regs or {})}
+        self.regs = {203: 5720, 204: 330, 205: 4500, 210: 0, 244: 2, 262: 5023, 274: 5, 280: 256, **(regs or {})}
         self.writes = []
         self.corrupt = corrupt or {}
         self.fail_reads = fail_reads
@@ -109,10 +109,10 @@ def test_export_needs_fresh_plan():
     con.apply(Targets(export=True, plan_age_s=3600))
     assert inv.writes == []  # stays zero export (already 2)
     con.apply(Targets(export=True, plan_age_s=30))
-    assert inv.writes == [(274, 4), (244, 0)]
+    assert inv.writes == [(274, 4), (280, 0), (244, 0)]
     clock.t += 61
     con.apply(Targets(export=True, plan_age_s=3600))
-    assert inv.writes[-2:] == [(244, 2), (274, 5)]
+    assert inv.writes[-3:] == [(244, 2), (274, 5), (280, 256)]
 
 
 
@@ -358,7 +358,7 @@ def test_selling_sets_soc_floor_before_export():
     inv = FakeInverter()
     con, _ = ctl(inv, allow_export_mode=True)
     con.apply(Targets(export=True, soc=60, plan_age_s=5))
-    assert [r for r, _ in inv.writes] == [274, 262, 244]
+    assert [r for r, _ in inv.writes] == [274, 280, 262, 244]
 
 
 def test_fault_keeps_export_off_without_hammering():
@@ -385,7 +385,7 @@ def test_grid_charge_off_while_selling_and_back_on_after():
     con.apply(Targets(export=False, soc=40, plan_age_s=5))
     assert inv.regs[244] == 2 and inv.regs[274] == 5
     # 244 goes back before grid charge
-    assert inv.writes[-2:] == [(244, 2), (274, 5)]
+    assert inv.writes[-3:] == [(244, 2), (274, 5), (280, 256)]
 
 
 def test_grid_charge_untouched_without_export_mode():
@@ -481,3 +481,59 @@ def test_start_up_repairs_grid_charge_left_off_by_a_crash():
     con, _ = ctl(inv, allow_export_mode=True)
     con.apply(Targets(export=False, soc=40, plan_age_s=5))
     assert inv.regs[244] == 2 and inv.regs[274] == 5
+
+
+# -- peak shaving (register 280 bit 8) -----------------------------------------
+
+def test_peak_shaving_off_while_selling_and_back_on():
+    inv = FakeInverter({280: 0x0156})
+    con, clock = ctl(inv, allow_export_mode=True)
+    con.apply(Targets(export=True, soc=40, plan_age_s=5))
+    assert inv.regs[280] == 0x0056 and inv.regs[244] == 0
+    clock.t += 1
+    con.apply(Targets(export=False, soc=40, plan_age_s=5))
+    assert inv.regs[280] == 0x0156 and inv.regs[244] == 2
+
+
+def test_peak_shaving_other_bits_can_never_be_written():
+    inv = FakeInverter()
+    con, _ = ctl(inv, allow_export_mode=True)
+    with pytest.raises(c.ControlFault):
+        con._set(280, 0x0101)
+
+
+def test_no_export_while_peak_shaving_still_on():
+    inv = FakeInverter()
+    real_write = inv.write_one
+    inv.write_one = lambda r, v: (_ for _ in ()).throw(InverterError("down")) if r == 280 else real_write(r, v)
+    con, clock = ctl(inv, allow_export_mode=True)
+    con.apply(Targets(export=True, soc=40, plan_age_s=5))
+    assert inv.regs[244] == 2 and inv.regs[280] == 256
+    clock.t += 1
+    con.apply(Targets(export=False, soc=40, plan_age_s=5))
+    assert inv.regs[274] == 5
+
+
+def test_peak_shaving_already_off_is_left_off():
+    inv = FakeInverter({280: 0})
+    con, clock = ctl(inv, allow_export_mode=True)
+    con.apply(Targets(export=True, soc=40, plan_age_s=5))
+    assert inv.regs[244] == 0
+    clock.t += 1
+    con.apply(Targets(export=False, soc=40, plan_age_s=5))
+    assert inv.regs[280] == 0 and all(r != 280 for r, _ in inv.writes)
+
+
+def test_stop_restores_peak_shaving():
+    inv = FakeInverter()
+    con, _ = ctl(inv, allow_export_mode=True)
+    con.apply(Targets(export=True, soc=40, plan_age_s=5))
+    assert con.stop_export("add-on stopping") is True
+    assert inv.regs[244] == 2 and inv.regs[274] == 5 and inv.regs[280] == 256
+
+
+def test_start_up_repairs_peak_shaving_left_off_by_a_crash():
+    inv = FakeInverter({244: 0, 274: 4, 280: 0})
+    con, _ = ctl(inv, allow_export_mode=True)
+    con.apply(Targets(export=False, soc=40, plan_age_s=5))
+    assert inv.regs[244] == 2 and inv.regs[274] == 5 and inv.regs[280] == 256

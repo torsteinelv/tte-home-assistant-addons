@@ -18,7 +18,7 @@ Hver inverter får i tillegg `connection`, `last_update` og
 Bare den inverteren som har `control: true` blir styrt. I et
 parallelloppsett er det masteren; den andre følger etter.
 
-Pluginen kan bare skrive fire registre:
+Pluginen kan bare skrive fem registre:
 
 | Register | Hva | Lovlige verdier |
 |---|---|---|
@@ -26,13 +26,15 @@ Pluginen kan bare skrive fire registre:
 | 262 | Spenningsmål tidsluke 1 | `min_soc`-`max_soc` gjort om til spenning, aldri over batteriets float-spenning (register 203) eller under tom-spenning (205) |
 | 244 | Arbeidsmodus | 2 = nulleksport, 0 = selge (bare med `allow_export_mode`) |
 | 274 | «Grid»-lading tidsluke 1 | Bare bit 0 kan endres, resten av registeret blir aldri rørt (bare med `allow_export_mode`) |
+| 280 | Grid Peak Shaving | Bare bit 8 kan endres, resten av registeret blir aldri rørt (bare med `allow_export_mode`) |
 
-Mens den selger, slås «Grid»-lading i tidsluke 1 av. Med den på dekker Deye
-i Selling First bare sin egen lastutgang og selger ingenting (målt
-3. desember 2026). Krysset slås på igjen med en gang salget stopper, når
-pluginen stopper, ved feil, og hvis pluginen finner inverteren i salgsmodus
-ved oppstart (f.eks. etter et krasj). Salg starter først når krysset er
-bekreftet av.
+Mens den selger, slås «Grid»-lading i tidsluke 1 og «Grid Peak Shaving» av.
+I Selling First dekket Deye bare sin egen lastutgang og solgte ingenting
+(målt 3. desember 2026); peak shaving hindrer salg fra batteriet. Begge slås
+på igjen med en gang salget stopper, når pluginen stopper, ved feil, og hvis
+pluginen finner inverteren i salgsmodus den ikke satte selv (f.eks. etter et
+krasj). Salg starter først når begge er bekreftet av. Taket mot nettet
+ligger uansett i EMHASS (`maximum_power_from_grid`).
 
 Sikringer:
 

@@ -1,6 +1,6 @@
 name: "Deye EMHASS"
 description: "Reads Deye hybrid inverters (Solarman V5) and controls the battery from EMHASS, with hard safety limits"
-version: "2.4.0"
+version: "2.5.0"
 slug: "deye-emhass"
 url: "https://github.com/torsteinelv/tte-home-assistant-addons/tree/main/deye-emhass"
 init: false
