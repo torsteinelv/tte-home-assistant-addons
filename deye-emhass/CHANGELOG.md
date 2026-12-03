@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.3.1
+
+- Rettet (funnet i første ekte kjøring): en liten planlagt lading (f.eks.
+  -90 W) mens huset kjøper strøm ble tolket som sollading og satte målet til
+  30 %, så batteriet ble tømt i stedet for spart. Batterieffekt innenfor
+  100 W regnes nå som hvile (låst), og sollading mens huset kjøper beholder
+  nåværende mål i stedet for 30 %.
+
 ## 2.3.0
 
 - Planen ser så langt fram som det finnes priser, 24-48 timer (i praksis til

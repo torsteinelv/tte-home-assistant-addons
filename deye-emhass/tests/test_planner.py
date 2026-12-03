@@ -298,6 +298,8 @@ def test_hold_only_when_buying_from_grid():
     plan, now = plan_with([{"P_batt": 800, "P_grid": 1500, "SOC_opt": 0.55}])
     t = T(plan, now, soc=60)
     assert (t.soc, t.charge_amps) == (55, 0)  # discharging part of the load
+    plan, now = plan_with([{"P_batt": 60, "P_grid": 1500, "SOC_opt": 0.55}])
+    assert T(plan, now, soc=60).soc == 60  # tiny discharge = resting: hold
 
 
 
@@ -311,7 +313,7 @@ def test_sun_charging_while_buying_a_little_is_self_use():
     row = {"P_batt": -2000, "P_grid": 300, "SOC_opt": 0.7, "P_PV": 5000, "P_Load": 1500}
     plan, now = plan_with([row])
     t = T(plan, now, soc=50)
-    assert (t.soc, t.charge_amps) == (30, 40)  # 3.5 kW surplus covers the 2 kW: sun
+    assert (t.soc, t.charge_amps) == (50, 40)  # 3.5 kW surplus covers the 2 kW: sun
 
 
 def test_grid_charge_needs_pv_and_load_columns_else_counts_as_grid():
@@ -333,3 +335,20 @@ def test_horizon_follows_available_prices():
         st[k]["attributes"]["raw_tomorrow"] = []
     p = payload(st)
     assert p["prediction_horizon"] == 96 and p["delta_forecast_daily"] == 1
+
+
+
+def test_tiny_planned_charge_while_buying_is_hold_not_self_use():
+    """Live 2026-12-03 16:24: plan P_batt -90 W, grid +3534 W, no sun.
+    Must hold the battery (save it for tomorrow's peak), not drop to 30 %."""
+    row = {"P_batt": -90, "P_grid": 3534, "SOC_opt": 0.4911, "P_PV": 0, "P_Load": 3444}
+    plan, now = plan_with([row])
+    t = T(plan, now, soc=49)
+    assert (t.soc, t.charge_amps, t.export) == (49, 0, False)
+
+
+def test_sun_charging_while_buying_keeps_current_target():
+    row = {"P_batt": -2000, "P_grid": 300, "SOC_opt": 0.7, "P_PV": 5000, "P_Load": 1500}
+    plan, now = plan_with([row])
+    t = T(plan, now, soc=50)
+    assert (t.soc, t.charge_amps) == (50, 40)  # PV may charge, no grid top-up

@@ -89,10 +89,10 @@ Slik går det:
    | SOC under 30 % | 30 % | maks | nei |
    | batteri ut, nett ut (selger) | planens | 0 | ja |
    | nett kjøper ikke (≤ 100 W) | 30 % | maks | nei |
-   | batteri lader fra sol, nett kjøper litt | 30 % | maks | nei |
+   | batteri lader fra sol, nett kjøper litt | nåværende | maks | nei |
    | batteri lader fra nettet | max(planens, nå) | effekt / spenning / 2 | nei |
    | batteri ut, nett kjøper | planens | 0 | nei |
-   | batteri hviler, nett kjøper | nåværende (låst) | 0 | nei |
+   | batteri hviler (±100 W), nett kjøper | nåværende (låst) | 0 | nei |
 
    Utgangspunktet er at inverteren styrer selv: når planen ikke kjøper strøm,
    går målet ned til 30 % og inverteren dekker forbruket fra batteriet og lader
