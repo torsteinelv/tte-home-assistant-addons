@@ -146,6 +146,7 @@ Assistant; før den er kjent optimeres det ikke.
 | `control.plan_max_age_minutes` | 15 | |
 | `control.source` | `home_assistant` | `home_assistant` eller `emhass` |
 | `emhass.url` | | F.eks. `http://10.10.0.29` |
+| `emhass.api_token` | | Token for EMHASS 0.19+ (`EMHASS_API_TOKEN` hos EMHASS). Sendes som `Authorization: Bearer`. Tom = ingen token |
 | `emhass.publish_prefix` | (av) | Publiser planen som `sensor.<prefix>*`; `""` = vanlige navn |
 | `emhass.deferrable_loads` | bereder + bil | Liste med `hours_entity` og valgfri `rush_entity` |
 | `emhass.interval_minutes` | 5 | |

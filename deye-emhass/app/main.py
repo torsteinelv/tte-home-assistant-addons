@@ -330,7 +330,8 @@ def main() -> int:
                 deferrable_loads=loads,
                 ts_round=em_opts.get("ts_round", "first"),
             )
-            worker = PlanWorker(em_cfg, Emhass(em_cfg.url), ha, inverter_volts)
+            emhass = Emhass(em_cfg.url, token=em_opts.get("api_token") or None)
+            worker = PlanWorker(em_cfg, emhass, ha, inverter_volts)
             log.info("Control source: EMHASS at %s, every %s s, %s deferrable loads",
                      em_cfg.url, em_cfg.interval_s, len(loads))
 

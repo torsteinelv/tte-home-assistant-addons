@@ -6,6 +6,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
+import requests
 
 from app.planner import (
     DeferrableLoad, Emhass, EmhassConfig, InputError, Plan, battery_soc, build_payload,
@@ -194,6 +195,7 @@ class FakeEmhass(BaseHTTPRequestHandler):
     plan = {"status": "ok", "generated_at": "2026-12-03T12:06:00Z", "emhass_schema_version": "1.0",
             "plan": [{"timestamp": "2026-12-03T12:00:00Z", "P_batt": 1, "P_grid": 0, "SOC_opt": 0.5}]}
     fail_publish = False
+    token = None  # set = require "Authorization: Bearer <token>" like EMHASS 0.19
 
     def log_message(self, *a):
         pass
@@ -206,7 +208,15 @@ class FakeEmhass(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _denied(self):
+        if FakeEmhass.token and self.headers.get("Authorization") != f"Bearer {FakeEmhass.token}":
+            self._send({"error": "unauthorized"}, 401)
+            return True
+        return False
+
     def do_POST(self):
+        if self._denied():
+            return
         n = int(self.headers.get("Content-Length", 0))
         FakeEmhass.calls.append((self.path, json.loads(self.rfile.read(n) or b"{}")))
         if self.path.endswith("publish-data") and FakeEmhass.fail_publish:
@@ -214,6 +224,8 @@ class FakeEmhass(BaseHTTPRequestHandler):
         self._send("ok")
 
     def do_GET(self):
+        if self._denied():
+            return
         self._send(FakeEmhass.last_run if self.path.endswith("last-run") else FakeEmhass.plan)
 
 
@@ -224,6 +236,20 @@ def server():
     FakeEmhass.calls = []
     yield f"http://127.0.0.1:{srv.server_port}"
     srv.shutdown()
+    FakeEmhass.token = None
+
+
+def test_emhass_token(server):
+    FakeEmhass.token = "s3cret"
+    asked = datetime(2026, 12, 3, 12, 5, tzinfo=timezone.utc)
+    with pytest.raises(requests.HTTPError):
+        Emhass(server).optimize({})
+    with pytest.raises(requests.HTTPError):  # 401 is an error, not "no plan"
+        Emhass(server).plan(asked)
+    em = Emhass(server, token="s3cret")
+    em.optimize({"a": 1})
+    em.publish({})
+    assert em.plan(asked) is not None
 
 
 def test_emhass_client(server):
