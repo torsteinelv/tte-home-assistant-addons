@@ -79,6 +79,7 @@ WRITABLE = {
 }
 
 MIN_SECONDS_BETWEEN_WRITES = 60
+SAG_DEADBAND = 15  # 0.01 V; below one SOC step (16.8), so real target changes still go through
 MAX_WRITES_PER_HOUR = 40
 READBACK_TRIES = 3
 BAD_SETTINGS_BEFORE_FAULT = 3
@@ -102,6 +103,8 @@ class Targets:
     charge_amps: float | None = None
     export: bool | None = None
     plan_age_s: float | None = None
+    # Volts to lower the voltage target by (sag while discharging), -1.5..0.
+    voltage_offset: float = 0.0
 
 
 def soc_to_voltage(soc: float) -> int:
@@ -392,6 +395,15 @@ class Controller:
                         self.limits.min_soc, self.limits.max_soc)
             return
         volt = soc_to_voltage(soc)
+        offset = t.voltage_offset
+        if isinstance(offset, (int, float)) and math.isfinite(offset) and -1.5 <= offset < 0:
+            # Never below the voltage of min_soc, whatever the offset says.
+            volt = max(volt + int(round(offset * 100)), soc_to_voltage(self.limits.min_soc))
+            applied = self._applied.get(REG_TOU1_VOLTAGE)
+            if applied is not None and abs(volt - applied) < SAG_DEADBAND:
+                return  # only the sag estimate moved: no write
+        elif offset:
+            log.warning("Ignoring voltage offset %s", offset)
         if self._applied.get(REG_TOU1_VOLTAGE) == volt:
             return
         regs = self.inv.read(REG_BATTERY_FLOAT_V, REG_BATTERY_EMPTY_V)

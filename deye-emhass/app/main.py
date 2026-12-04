@@ -21,6 +21,7 @@ from .hass import HomeAssistant, read_targets
 from .inverter import Inverter, InverterConfig, InverterError
 from .mqtt import Publisher
 from .planner import (DeferrableLoad, InputError, Emhass, EmhassConfig, battery_soc, build_payload,
+                      resting_voltage,
                       publish_ids, targets_from_plan)
 
 log = logging.getLogger("deye")
@@ -145,7 +146,7 @@ class PlanWorker:
             except Exception as err:  # noqa: BLE001
                 log.warning("Home Assistant time zone not available yet: %s", err)
                 return False
-        _, soc, _ = self._volts()
+        soc = self._volts()[1]
         if soc is None:
             return False
         states = {e: self._ha.state(e) for e in self.cfg.entities()}
@@ -275,15 +276,38 @@ def main() -> int:
     worker = None
     by_name = {d.name: d for d in rmap.sensors}
     v_batt_def, v_grid_def = by_name["Battery Voltage"], by_name["Grid Voltage L1"]
+    p_batt_def = by_name["Battery Power"]
+    resistance_ohm = float(em_opts.get("battery_resistance_mohm", 10)) / 1000  # 0 = off
 
     def inverter_volts():
-        """(battery V, SOC %, grid V); SOC None when the voltage is implausible."""
-        regs = master.read(v_grid_def.registers[0], v_batt_def.registers[0])
+        """(battery V, SOC %, grid V, uncorrected SOC %, pack W); SOCs None when
+        the voltage is implausible.
+
+        The SOC uses the voltage corrected for the battery current (resting
+        voltage), so it does not jump with the load. Pack power is the master's
+        battery power times the inverters currently answering (they share the
+        load in parallel).
+        """
+        first = min(v_grid_def.registers[0], v_batt_def.registers[0], p_batt_def.registers[0])
+        last = max(v_grid_def.registers[0], v_batt_def.registers[0], p_batt_def.registers[0])
+        regs = master.read(first, last)
         vb, vg = decode_sensor(v_batt_def, regs), decode_sensor(v_grid_def, regs)
-        soc = battery_soc(vb)
+        pw = decode_sensor(p_batt_def, regs)
+        pack_w = pw
+        reg_p = p_batt_def.registers[0]
+        for other in inverters:
+            if other is master or pack_w is None:
+                continue
+            try:  # an inverter that does not answer counts as 0 W
+                pack_w += decode_sensor(p_batt_def, other.read(reg_p, reg_p)) or 0
+            except InverterError:
+                pass
+        raw = soc = battery_soc(vb)
+        if soc is not None:
+            soc = battery_soc(resting_voltage(vb, pack_w, resistance_ohm))
         if soc is None:
             log.warning("Implausible battery voltage %s V", vb)
-        return vb, soc, vg
+        return vb, soc, vg, raw, pack_w
 
     if controller and source == "emhass":
         if not em_opts.get("url"):
@@ -357,7 +381,7 @@ def main() -> int:
                 controller.apply(read_targets(ha, entities))
                 return
             try:
-                vb, soc, vg = inverter_volts()
+                vb, soc, vg, raw_soc, pack_w = inverter_volts()
             except InverterError as err:
                 log.warning("Could not read battery voltage: %s", err)
                 controller.apply(None)
@@ -365,7 +389,8 @@ def main() -> int:
             controller.apply(targets_from_plan(worker.plan, datetime.now(timezone.utc), soc,
                                                vb, vg,
                                                controller.limits.plan_max_age_s,
-                                               controller.limits.max_charge_amps))
+                                               controller.limits.max_charge_amps,
+                                               resistance_ohm, pack_w, raw_soc))
 
     while not stop.is_set():
         started = time.monotonic()

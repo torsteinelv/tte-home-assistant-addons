@@ -696,3 +696,41 @@ def test_no_export_if_state_can_not_be_saved(tmp_path):
     con, _ = ctl(inv, state_path=str(tmp_path / "missing" / "x.json"), allow_export_mode=True)
     con.apply(_sell())
     assert con.fault and inv.regs[244] == 2 and inv.regs[274] == 5
+
+
+# -- voltage offset (sag while discharging) ---------------------------------------
+
+def test_voltage_offset_lowers_target():
+    inv = FakeInverter()
+    con, _ = ctl(inv)
+    con.apply(Targets(soc=40, voltage_offset=-0.8))
+    assert inv.regs[262] == c.soc_to_voltage(40) - 80
+
+
+def test_voltage_offset_never_below_min_soc():
+    inv = FakeInverter()
+    con, _ = ctl(inv, min_soc=30)
+    con.apply(Targets(soc=31, voltage_offset=-1.5))
+    assert inv.regs[262] == c.soc_to_voltage(30)
+
+
+def test_bad_voltage_offset_ignored():
+    for bad in (-5.0, 0.5, float("nan"), "x"):
+        inv = FakeInverter()
+        con, _ = ctl(inv)
+        con.apply(Targets(soc=40, voltage_offset=bad))
+        assert inv.regs[262] == c.soc_to_voltage(40)
+
+
+def test_sag_wobble_does_not_rewrite_target():
+    inv = FakeInverter()
+    con, clock = ctl(inv)
+    con.apply(Targets(soc=40, voltage_offset=-0.7))
+    n = len(inv.writes)
+    for off in (-0.8, -0.7, -0.6, -0.8):
+        clock.t += 61
+        con.apply(Targets(soc=40, voltage_offset=off))
+    assert len(inv.writes) == n
+    clock.t += 61
+    con.apply(Targets(soc=39, voltage_offset=-0.7))        # a real SOC step still goes through
+    assert inv.regs[262] == c.soc_to_voltage(39) - 70

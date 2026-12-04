@@ -1,6 +1,6 @@
 name: "Deye EMHASS"
 description: "Reads Deye hybrid inverters (Solarman V5) and controls the battery from EMHASS, with hard safety limits"
-version: "2.5.2"
+version: "2.6.0"
 slug: "deye-emhass"
 url: "https://github.com/torsteinelv/tte-home-assistant-addons/tree/main/deye-emhass"
 init: false
@@ -35,6 +35,7 @@ options:
     interval_minutes: 5
     deadline_hour: 8
     soc_final: 0.5
+    battery_resistance_mohm: 10
   dump_registers: ""
 schema:
   inverters:
@@ -64,6 +65,7 @@ schema:
     interval_minutes: "int(1,60)?"
     deadline_hour: "int(0,23)?"
     soc_final: "float(0.1,0.9)?"
+    battery_resistance_mohm: "float(0,20)?"
     deferrable_loads:
       - hours_entity: str
         rush_entity: "str?"
