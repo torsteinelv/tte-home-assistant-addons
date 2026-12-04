@@ -7,9 +7,14 @@
   feil, uten plan eller uten svar fra Home Assistant. Før skjedde det bare
   når planen var fersk, så en feil eller gammel plan kunne la 210 stå på 0,
   og solen kunne ikke lade batteriet.
-- Når pluginen stopper eller får feil, settes en ladestrøm pluginen selv har
-  senket tilbake til `max_charge_amps`. Innstillinger den aldri har rørt får
-  stå.
+- Strømbrudd oppdages på status for nettilkobling (register 194, 0 =
+  off-grid) eller nettspenning under 50 V. En lesefeil beholder siste kjente
+  tilstand, og salg slås av med en gang nettet faller.
+- Når pluginen stopper eller får feil og styrer ladestrømmen (kilde emhass
+  eller `charge_amps_entity` satt), settes 210 til `max_charge_amps`. Det
+  retter også en 0 etter et krasj.
+- Kjent begrensning: sikringen virker bare mens pluginen kjører og når
+  loggeren. Home Assistant og nettverket til inverteren bør stå på UPS-kursen.
 
 ## 2.6.0
 

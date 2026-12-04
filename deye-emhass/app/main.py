@@ -252,7 +252,9 @@ def main() -> int:
         )
         controller = Controller(master, limits, dry_run=bool(ctrl.get("dry_run", True)),
                                 notify=HomeAssistant(token).notify,
-                                state_path=SELL_BITS_STATE)
+                                state_path=SELL_BITS_STATE,
+                                controls_charging=(ctrl.get("source") == "emhass"
+                                                   or bool(ctrl.get("charge_amps_entity"))))
         log.info("Control on %s, dry_run=%s, export mode %s", master.name,
                  controller.dry_run, "allowed" if limits.allow_export_mode else "off")
     entities = {

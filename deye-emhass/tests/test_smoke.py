@@ -12,7 +12,7 @@ from tests.fake_logger import FakeLogger
 
 
 def test_main_loop_runs_and_stops(tmp_path: Path):
-    fake = FakeLogger(42, {150: 2300, 203: 5720, 204: 330, 205: 4500, 210: 0, 244: 2, 262: 5023})
+    fake = FakeLogger(42, {150: 2300, 194: 1, 203: 5720, 204: 330, 205: 4500, 210: 0, 244: 2, 262: 5023})
     opts = {
         "inverters": [{"name": "inverter1", "host": "127.0.0.1", "serial": 42,
                        "port": fake.port, "control": True}], "poll_interval": 10, "publish_sensors": False,

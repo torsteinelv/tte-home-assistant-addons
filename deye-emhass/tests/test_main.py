@@ -46,7 +46,7 @@ def test_missing_entity_keys_mean_not_used(tmp_path):
     from pathlib import Path
 
     from tests.fake_logger import FakeLogger
-    fake = FakeLogger(7, {150: 2300, 203: 5720, 204: 330, 205: 4500, 210: 0, 244: 2, 262: 5023})
+    fake = FakeLogger(7, {150: 2300, 194: 1, 203: 5720, 204: 330, 205: 4500, 210: 0, 244: 2, 262: 5023})
     opts = {"inverters": [{"name": "inverter1", "host": "127.0.0.1", "serial": 7,
                            "port": fake.port, "control": True}],
             "poll_interval": 10, "publish_sensors": False,

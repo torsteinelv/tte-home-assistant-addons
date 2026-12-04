@@ -33,8 +33,10 @@ Safety rules (hard-coded, options can only make them stricter):
 * Off-grid (grid voltage below 50 V, inverter running as UPS) the charge
   current (210) is set to max_charge_amps on every cycle, before anything
   else and also while faulted or without a plan, so the sun can charge the
-  battery. When the add-on stops or faults, a charge current it lowered itself
-  goes back to max_charge_amps, so it never leaves its own 0 behind.
+  battery. Off-grid means grid-connected status 0 or grid voltage below
+  50 V; a read error keeps the last known state. When the add-on stops or
+  faults and it manages the charge current, 210 goes back to
+  max_charge_amps, so it never leaves a 0 behind (also one from a crash).
 * dry_run logs what would be written and writes nothing.
 """
 
@@ -60,6 +62,7 @@ REG_TOU1_VOLTAGE = 262  # 0.01 V, time-of-use slot 1 battery target
 REG_TOU1_FLAGS = 274  # time-of-use slot 1: bit 0 grid charge, bit 2 gen charge
 GRID_CHARGE_BIT = 0x01
 REG_GRID_V = 150  # 0.1 V, grid voltage L1 (read only)
+REG_GRID_STATUS = 194  # grid-connected status, 0 = off-grid (read only)
 OFF_GRID_V = 500  # below 50.0 V the grid counts as down
 REG_SPECIAL_FUNCTIONS = 280  # bit 8: grid peak shaving (single-phase hybrids)
 PEAK_SHAVING_BIT = 0x0100
@@ -129,7 +132,8 @@ class Postponed(Exception):
 
 class Controller:
     def __init__(self, inverter: Inverter, limits: ControlLimits, dry_run: bool = True,
-                 clock=time.monotonic, notify=None, state_path: str | None = None):
+                 clock=time.monotonic, notify=None, state_path: str | None = None,
+                 controls_charging: bool = True):
         if not 0 <= limits.max_charge_amps <= HARD_MAX_CHARGE_A:
             raise ValueError("max_charge_amps outside hard limit")
         if not 0 < limits.min_soc < limits.max_soc < 100:
@@ -154,6 +158,10 @@ class Controller:
             log.warning("Sell bits left off by an earlier run, will restore: %s",
                         sorted(self._cleared))
         self.last_action = "none"
+        # The add-on manages 210 (so a 0 there may be ours, also from a crashed
+        # run): raise it to max on stop and fault.
+        self.controls_charging = controls_charging
+        self._grid_was_down = False
 
     # -- persisted state ------------------------------------------------------
     def _load_cleared(self) -> set[int]:
@@ -198,12 +206,19 @@ class Controller:
 
     # -- public -------------------------------------------------------------
     def grid_down(self) -> bool:
-        """True when the inverter reports no grid (running as UPS)."""
+        """True when the inverter runs as UPS: grid-connected status off-grid, or
+        grid voltage below 50 V. On a read error the last known state is kept."""
         try:
-            return self.inv.read_one(REG_GRID_V) < OFF_GRID_V
+            down = (self.inv.read_one(REG_GRID_STATUS) == 0
+                    or self.inv.read_one(REG_GRID_V) < OFF_GRID_V)
         except InverterError as err:
-            log.warning("Could not read grid voltage: %s", err)
-            return False
+            log.warning("Could not read grid state, keeping last (%s): %s",
+                        "down" if self._grid_was_down else "up", err)
+            return self._grid_was_down
+        if down != self._grid_was_down:
+            log.warning("Grid %s", "DOWN: running as UPS" if down else "back")
+        self._grid_was_down = down
+        return down
 
     def ensure_charging(self, reason: str) -> bool:
         """Charge current (210) to max_charge_amps, so PV can charge the battery.
@@ -230,16 +245,12 @@ class Controller:
             log.error("Could not set charge current (%s): %s", reason, err)
         return False
 
-    def _lowered_charging(self) -> bool:
-        """We set the charge current below max (so it is ours to raise again)."""
-        applied = self._applied.get(REG_MAX_CHARGE_A)
-        return applied is not None and applied < self.limits.max_charge_amps
-
     def release(self, reason: str) -> None:
-        """Add-on stopping: no export, and a charge current we lowered goes back
-        to max, so the battery can charge from PV if the grid fails later."""
+        """Add-on stopping: no export, and if the add-on manages the charge
+        current it goes back to max, so the battery can charge from PV if the
+        grid fails later (also repairs a 0 left by a crashed run)."""
         self.stop_export(reason)
-        if self._lowered_charging():
+        if self.controls_charging:
             self.ensure_charging(reason)
 
     def apply(self, targets: Targets | None) -> None:
@@ -248,6 +259,7 @@ class Controller:
         if off_grid:
             # Before anything else, also while faulted or without inputs.
             self.ensure_charging("grid down")
+            self.stop_export("grid down", attempts=1)
             if targets is not None:
                 targets.charge_amps = float(self.limits.max_charge_amps)
                 targets.export = False
@@ -563,5 +575,5 @@ class Controller:
         self._notify(f"Deye-styringen er stoppet: {reason}. Start add-on på nytt etter sjekk.")
         self._applied.pop(REG_WORK_MODE, None)  # force a real check of 244
         self.stop_export("control fault")
-        if self._lowered_charging():
+        if self.controls_charging:
             self.ensure_charging("control fault")
