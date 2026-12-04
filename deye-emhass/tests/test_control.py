@@ -37,9 +37,10 @@ class Clock:
         return self.t
 
 
-def ctl(inv, dry_run=False, **lim):
+def ctl(inv, dry_run=False, state_path=None, **lim):
     clock = Clock()
-    return Controller(inv, ControlLimits(**lim), dry_run=dry_run, clock=clock), clock
+    return Controller(inv, ControlLimits(**lim), dry_run=dry_run, clock=clock,
+                      state_path=state_path), clock
 
 
 def test_soc_and_amps_written_and_verified():
@@ -476,12 +477,6 @@ def test_fault_restores_grid_charge():
     assert con.fault and inv.regs[244] == 2 and inv.regs[274] == 5
 
 
-def test_start_up_repairs_grid_charge_left_off_by_a_crash():
-    inv = FakeInverter({244: 0, 274: 4})
-    con, _ = ctl(inv, allow_export_mode=True)
-    con.apply(Targets(export=False, soc=40, plan_age_s=5))
-    assert inv.regs[244] == 2 and inv.regs[274] == 5
-
 
 # -- peak shaving (register 280 bit 8) -----------------------------------------
 
@@ -532,8 +527,172 @@ def test_stop_restores_peak_shaving():
     assert inv.regs[244] == 2 and inv.regs[274] == 5 and inv.regs[280] == 256
 
 
-def test_start_up_repairs_peak_shaving_left_off_by_a_crash():
+
+# -- persisted sell bits and review findings (Fable review 2026-12-04) ---------
+
+SELL = dict(export=True, plan_age_s=10)
+
+
+def _sell():
+    return Targets(**SELL)
+
+
+def _idle():
+    return Targets(export=False, plan_age_s=10)
+
+
+@pytest.fixture
+def state(tmp_path):
+    return str(tmp_path / "sell_bits.json")
+
+
+def test_crash_while_selling_and_plan_still_sells_after_restart(state):
+    inv = FakeInverter()
+    con, _ = ctl(inv, state_path=state, allow_export_mode=True)
+    con.apply(_sell())
+    assert inv.regs[244] == 0 and inv.regs[274] == 4 and inv.regs[280] == 0
+    con2, clock = ctl(inv, state_path=state, allow_export_mode=True)  # crash + restart
+    con2.apply(_sell())
+    clock.t += 61
+    con2.apply(_idle())
+    assert inv.regs[244] == 2 and inv.regs[274] == 5 and inv.regs[280] == 256
+
+
+def test_user_turns_bit_on_between_sales_no_export_with_bit_on():
+    inv = FakeInverter({274: 4, 280: 0})
+    con, clock = ctl(inv, allow_export_mode=True)
+    con.apply(_sell())
+    clock.t += 120
+    con.apply(_idle())
+    clock.t += 120
+    inv.regs[274] = 5
+    con.apply(_sell())
+    assert not (inv.regs[244] == 0 and inv.regs[274] & 1)
+
+
+def test_fault_never_switches_on_bits_the_user_had_off():
+    inv = FakeInverter({280: 0}, corrupt={210: 17})
+    con, _ = ctl(inv, allow_export_mode=True)
+    con.apply(Targets(export=True, plan_age_s=10, charge_amps=8))
+    assert con.fault and inv.regs[244] == 2 and inv.regs[280] == 0 and inv.regs[274] == 5
+
+
+def test_selling_first_from_the_panel_leaves_bits_alone():
     inv = FakeInverter({244: 0, 274: 4, 280: 0})
     con, _ = ctl(inv, allow_export_mode=True)
-    con.apply(Targets(export=False, soc=40, plan_age_s=5))
+    con.apply(_idle())
+    assert inv.regs[244] == 2 and inv.regs[274] == 4 and inv.regs[280] == 0
+
+
+def test_no_flapping_when_one_bit_can_not_be_cleared():
+    class Inv(FakeInverter):
+        def write_one(self, r, v):
+            if r == 280 and not v & 256:
+                self.writes.append((r, v))
+                raise InverterError("timeout")
+            super().write_one(r, v)
+    inv = Inv()
+    con, clock = ctl(inv, allow_export_mode=True)
+    for _ in range(10):
+        con.apply(_sell())
+        clock.t += 61
+    assert len([w for w in inv.writes if w[0] == 274]) <= 2
+    assert inv.regs[244] == 2
+
+
+def test_bits_not_restored_before_244_is_confirmed_off():
+    inv = FakeInverter()
+    con, clock = ctl(inv, allow_export_mode=True)
+    con.apply(_sell())
+    clock.t += 61
+    real = inv.write_one
+
+    def w(r, v):
+        if r == 244:
+            inv.writes.append((r, v))
+            raise InverterError("timeout")
+        real(r, v)
+    inv.write_one = w
+    con.apply(_idle())
+    assert not (inv.regs[244] == 0 and inv.regs[274] & 1)
+
+
+def test_dry_run_never_writes_sell_bits():
+    inv = FakeInverter()
+    con, clock = ctl(inv, dry_run=True, allow_export_mode=True)
+    con.apply(_sell())
+    clock.t += 61
+    inv.regs[274] = 4
+    con.apply(_idle())
+    assert inv.writes == []
+
+
+def test_failed_restore_on_shutdown_is_repaired_after_restart(state):
+    inv = FakeInverter()
+    con, _ = ctl(inv, state_path=state, allow_export_mode=True)
+    con.apply(_sell())
+    real = inv.write_one
+
+    def w(r, v):
+        if r != 244:
+            raise InverterError("timeout")
+        real(r, v)
+    inv.write_one = w
+    assert con.stop_export("add-on stopping") is True
+    inv.write_one = real
+    con2, _ = ctl(inv, state_path=state, allow_export_mode=True)
+    con2.apply(_idle())
+    assert inv.regs[274] == 5 and inv.regs[280] == 256
+
+
+def test_crash_between_bits_and_244_is_repaired(state):
+    inv = FakeInverter()
+    con, clock = ctl(inv, state_path=state, allow_export_mode=True)
+    con._writes.extend([clock.t] * (c.MAX_WRITES_PER_HOUR - 2))  # cap hits at 244
+    con.apply(_sell())
+    assert inv.regs[244] == 2 and inv.regs[274] == 4
+    con2, _ = ctl(inv, state_path=state, allow_export_mode=True)
+    con2.apply(_idle())
+    assert inv.regs[274] == 5 and inv.regs[280] == 256
+
+
+def test_repaired_even_when_export_mode_disallowed_after_crash(state):
+    inv = FakeInverter()
+    con, _ = ctl(inv, state_path=state, allow_export_mode=True)
+    con.apply(_sell())
+    con2, _ = ctl(inv, state_path=state, allow_export_mode=False)
+    con2.apply(Targets(soc=40))
     assert inv.regs[244] == 2 and inv.regs[274] == 5 and inv.regs[280] == 256
+    import os
+    assert not os.path.exists(state)
+    # afterwards it never touches 244/274/280 again
+    n = len(inv.writes)
+    inv.regs[274] = 4
+    con2.apply(Targets(soc=40))
+    assert all(r not in (244, 274, 280) for r, _ in inv.writes[n:])
+
+
+def test_state_file_cleared_after_normal_sale(state):
+    import os
+    inv = FakeInverter()
+    con, clock = ctl(inv, state_path=state, allow_export_mode=True)
+    con.apply(_sell())
+    assert os.path.exists(state)
+    clock.t += 61
+    con.apply(_idle())
+    assert not os.path.exists(state)
+
+
+def test_unreadable_state_file_restores_both(state):
+    open(state, "w").write("garbage")
+    inv = FakeInverter({274: 4, 280: 0})
+    con, _ = ctl(inv, state_path=state, allow_export_mode=True)
+    con.apply(_idle())
+    assert inv.regs[274] == 5 and inv.regs[280] == 256
+
+
+def test_no_export_if_state_can_not_be_saved(tmp_path):
+    inv = FakeInverter()
+    con, _ = ctl(inv, state_path=str(tmp_path / "missing" / "x.json"), allow_export_mode=True)
+    con.apply(_sell())
+    assert con.fault and inv.regs[244] == 2 and inv.regs[274] == 5

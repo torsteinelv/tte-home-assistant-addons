@@ -25,6 +25,7 @@ from .planner import (DeferrableLoad, InputError, Emhass, EmhassConfig, battery_
 
 log = logging.getLogger("deye")
 OPTIONS = Path(os.environ.get("CONFIG_PATH", "/data/options.json"))
+SELL_BITS_STATE = str(OPTIONS.parent / "sell_bits.json")  # survives restarts (/data)
 SUPERVISOR = "http://supervisor"
 
 
@@ -232,7 +233,8 @@ def main() -> int:
             plan_max_age_s=int(ctrl.get("plan_max_age_minutes", 15)) * 60,
         )
         controller = Controller(master, limits, dry_run=bool(ctrl.get("dry_run", True)),
-                                notify=HomeAssistant(token).notify)
+                                notify=HomeAssistant(token).notify,
+                                state_path=SELL_BITS_STATE)
         log.info("Control on %s, dry_run=%s, export mode %s", master.name,
                  controller.dry_run, "allowed" if limits.allow_export_mode else "off")
     entities = {
