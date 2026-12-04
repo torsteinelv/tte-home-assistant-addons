@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.5.2
+
+- `Total Grid Production` (0x3F/0x40) har `state_class: total` i stedet for
+  `total_increasing`. Telleren går ned mens inverteren lader batteriet fra
+  nett, så Home Assistant fikk negative timer og filteret i pluginen logget
+  «holding» hele natten.
+
 ## 2.5.1
 
 Rettelser etter Fable-gjennomgang av salgsbitene (274 bit 0, 280 bit 8):
