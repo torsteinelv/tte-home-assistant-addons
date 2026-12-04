@@ -358,40 +358,50 @@ def test_sun_charging_while_buying_keeps_current_target():
 
 def test_resting_voltage_corrects_both_ways():
     from app.planner import resting_voltage
-    # 2 inverters x 1900 W discharge at 48 V = ~79 A, x 0.010 ohm = +0.79 V
-    assert abs(resting_voltage(48.0, 1900, 2, 0.010) - 48.79) < 0.01
-    # charging reads high, corrected down
-    assert abs(resting_voltage(50.0, -2000, 2, 0.010) - 49.2) < 0.01
-    # capped
-    assert resting_voltage(48.0, 20000, 2, 0.010) == 49.5
-    # off / missing data: unchanged
-    assert resting_voltage(48.0, 1900, 2, 0.0) == 48.0
-    assert resting_voltage(48.0, None, 2, 0.010) == 48.0
-    assert resting_voltage(None, 1900, 2, 0.010) is None
+    # 3800 W pack discharge at 48 V = ~79 A, x 0.010 ohm = +0.79 V
+    assert abs(resting_voltage(48.0, 3800, 0.010) - 48.79) < 0.01
+    assert abs(resting_voltage(50.0, -4000, 0.010) - 49.2) < 0.01   # charging reads high
+    assert resting_voltage(48.0, 40000, 0.010) == 49.5                # capped
+    assert resting_voltage(39.0, -8000, 0.010) == 38.0                # kept in range
+    assert resting_voltage(48.0, 3800, 0.0) == 48.0
+    assert resting_voltage(48.0, None, 0.010) == 48.0
+    assert resting_voltage(None, 3800, 0.010) is None
 
 
-def _sell_plan():
+def _plan(p_batt, p_grid, soc_opt):
     from datetime import datetime, timezone
     from app.planner import Plan
     now = datetime(2026, 12, 4, 13, 0, tzinfo=timezone.utc)
-    row = {"timestamp": now.isoformat(), "P_batt": 3800, "P_grid": -1500, "SOC_opt": 0.40}
+    row = {"timestamp": now.isoformat(), "P_batt": p_batt, "P_grid": p_grid, "SOC_opt": soc_opt}
     return Plan(generated_at=now, rows=[row]), now
 
 
-def test_sell_target_lowered_by_expected_sag():
+def test_sell_offset_follows_measured_power_not_plan():
     from app.planner import targets_from_plan
-    plan, now = _sell_plan()
-    t = targets_from_plan(plan, now, 45, 48.0, 230, 900, 40, resistance_ohm=0.010)
-    assert t.export is True
-    assert abs(t.voltage_offset - (-3800 / 48.0 * 0.010)) < 0.01
+    plan, now = _plan(3800, -1500, 0.40)
+    t = targets_from_plan(plan, now, 45, 48.0, 230, 900, 40, 0.010, pack_w=3800, raw_soc=40)
+    assert t.export is True and t.voltage_offset == -0.7     # 3800/48.72*0.01 = 0.78 -> 0.7
+    t = targets_from_plan(plan, now, 45, 48.0, 230, 900, 40, 0.010, pack_w=600, raw_soc=44)
+    assert t.voltage_offset == -0.1                           # light real load: small offset
+    t = targets_from_plan(plan, now, 45, 48.0, 230, 900, 40, 0.010, pack_w=-200, raw_soc=46)
+    assert t.voltage_offset == 0                              # not actually discharging
 
 
 def test_no_offset_without_resistance_or_when_charging():
-    from datetime import datetime, timezone
-    from app.planner import Plan, targets_from_plan
-    plan, now = _sell_plan()
-    assert targets_from_plan(plan, now, 45, 48.0, 230, 900, 40).voltage_offset == 0
-    row = {"timestamp": now.isoformat(), "P_batt": -3500, "P_grid": 6000, "SOC_opt": 0.6}
-    t = targets_from_plan(Plan(generated_at=now, rows=[row]), now, 45, 48.0, 230, 900, 40,
-                          resistance_ohm=0.010)
-    assert t.voltage_offset == 0
+    from app.planner import targets_from_plan
+    plan, now = _plan(3800, -1500, 0.40)
+    assert targets_from_plan(plan, now, 45, 48.0, 230, 900, 40, pack_w=3800).voltage_offset == 0
+    plan, now = _plan(-3500, 6000, 0.6)
+    assert targets_from_plan(plan, now, 45, 48.0, 230, 900, 40, 0.010,
+                             pack_w=-3500).voltage_offset == 0
+
+
+def test_rescue_margin_and_raw_guard():
+    from app.planner import targets_from_plan
+    plan, now = _plan(3800, -1500, 0.30)
+    t = targets_from_plan(plan, now, 29, 47.0, 230, 900, 40, 0.010, pack_w=3800, raw_soc=25)
+    assert t.export is True                                   # 29 >= 28 and raw 25+4 >= 28
+    t = targets_from_plan(plan, now, 27, 47.0, 230, 900, 40, 0.010, pack_w=3800, raw_soc=25)
+    assert t.soc == 30 and t.charge_amps == 40 and not t.export
+    t = targets_from_plan(plan, now, 30, 46.0, 230, 900, 40, 0.010, pack_w=8000, raw_soc=21)
+    assert t.charge_amps == 40                                # big sag hides a low battery: raw guard

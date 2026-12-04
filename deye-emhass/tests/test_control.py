@@ -720,3 +720,17 @@ def test_bad_voltage_offset_ignored():
         con, _ = ctl(inv)
         con.apply(Targets(soc=40, voltage_offset=bad))
         assert inv.regs[262] == c.soc_to_voltage(40)
+
+
+def test_sag_wobble_does_not_rewrite_target():
+    inv = FakeInverter()
+    con, clock = ctl(inv)
+    con.apply(Targets(soc=40, voltage_offset=-0.7))
+    n = len(inv.writes)
+    for off in (-0.8, -0.7, -0.6, -0.8):
+        clock.t += 61
+        con.apply(Targets(soc=40, voltage_offset=off))
+    assert len(inv.writes) == n
+    clock.t += 61
+    con.apply(Targets(soc=39, voltage_offset=-0.7))        # a real SOC step still goes through
+    assert inv.regs[262] == c.soc_to_voltage(39) - 70

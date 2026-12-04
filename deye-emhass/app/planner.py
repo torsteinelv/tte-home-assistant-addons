@@ -38,6 +38,8 @@ TIMEOUT = (5, 180)  # connect, read
 GRID_IDLE_W = 100  # plan grid import up to this counts as "not buying"
 BATT_IDLE_W = 100  # plan battery power within this counts as resting
 MAX_SAG_V = 1.5  # cap for the voltage correction from battery current (both ways)
+RESCUE_SOC = 28  # below this (load-corrected) SOC: charge to 30 % at once
+RAW_RESCUE_MARGIN = 4  # rescue also when the uncorrected SOC is this far below
 
 
 class InputError(ValueError):
@@ -253,20 +255,20 @@ def publish_ids(prefix: str, n_deferrable: int) -> dict:
     }
 
 
-def resting_voltage(battery_v: float | None, battery_w: float | None, n_inverters: int,
+def resting_voltage(battery_v: float | None, pack_w: float | None,
                     resistance_ohm: float) -> float | None:
     """Estimate the pack voltage without load: the measured voltage sags while
     discharging and rises while charging by about current x internal resistance.
 
-    battery_w is one inverter's battery power (positive = discharging); the
-    inverters in parallel share the load about equally, so the pack current is
-    n_inverters times that. The correction is capped at MAX_SAG_V. Without a
-    usable power reading or with resistance 0 the measured voltage is returned.
+    pack_w is the battery power of the whole pack (positive = discharging). The
+    correction is capped at MAX_SAG_V and the result kept inside
+    BATTERY_V_RANGE (a plausible reading stays plausible). Without a usable
+    power reading or with resistance 0 the measured voltage is returned.
     """
-    if battery_v is None or battery_w is None or resistance_ohm <= 0 or battery_v <= 0:
+    if battery_v is None or pack_w is None or resistance_ohm <= 0 or battery_v <= 0:
         return battery_v
-    current = battery_w * max(n_inverters, 1) / battery_v
-    return battery_v + min(max(current * resistance_ohm, -MAX_SAG_V), MAX_SAG_V)
+    corrected = battery_v + min(max(pack_w / battery_v * resistance_ohm, -MAX_SAG_V), MAX_SAG_V)
+    return min(max(corrected, BATTERY_V_RANGE[0]), BATTERY_V_RANGE[1])
 
 
 def battery_soc(battery_v: float | None) -> float | None:
@@ -370,7 +372,8 @@ def grid_charge_w(row: dict, p_batt: float) -> float:
 def targets_from_plan(plan: Plan | None, now: datetime, soc_pct: float | None,
                       battery_v: float | None, grid_v: float | None,
                       max_age_s: float, max_amps: int = 40,
-                      resistance_ohm: float = 0.0) -> Targets | None:
+                      resistance_ohm: float = 0.0, pack_w: float | None = None,
+                      raw_soc: float | None = None) -> Targets | None:
     """Turn the plan row for now into targets (rules below and in DOCS.md).
 
     None means "inputs failed" (controller goes safe after a while); a Targets
@@ -398,7 +401,8 @@ def targets_from_plan(plan: Plan | None, now: datetime, soc_pct: float | None,
     # Rules, first match wins (see DOCS.md). Battery power within
     # BATT_IDLE_W counts as "resting" (EMHASS often plans e.g. -90 W).
     charging, discharging = p_batt < -BATT_IDLE_W, p_batt > BATT_IDLE_W
-    if soc_pct < 30:                              # rescue
+    low_raw = raw_soc is not None and raw_soc + RAW_RESCUE_MARGIN < RESCUE_SOC
+    if soc_pct < RESCUE_SOC or low_raw:           # rescue
         soc, amps, export = 30, max_amps, False
     elif discharging and p_grid < -100:           # selling from the battery
         soc, amps, export = max(plan_soc, 30), 0, True
@@ -422,11 +426,15 @@ def targets_from_plan(plan: Plan | None, now: datetime, soc_pct: float | None,
         amps = max_amps
 
     # The inverter compares the voltage under load with the target, so while
-    # discharging it stops early by the voltage sag. Lower the target by the
-    # expected sag at the planned power (the controller keeps it above min_soc).
+    # discharging it stops early by the voltage sag. Lower the target by the sag
+    # at the power the battery actually delivers (never more than planned), at
+    # the target's nominal voltage, in 0.1 V steps so it does not follow every
+    # voltage wobble. The controller keeps the target above min_soc.
     offset = 0.0
-    if amps == 0 and discharging and resistance_ohm > 0 and battery_v > 0:
-        offset = -min(p_batt / battery_v * resistance_ohm, MAX_SAG_V)
+    if amps == 0 and discharging and resistance_ohm > 0 and pack_w is not None and pack_w > 0:
+        nominal_v = 42.0 + soc / 100 * 16.8
+        sag = min(min(p_batt, pack_w) / nominal_v * resistance_ohm, MAX_SAG_V)
+        offset = -int(sag * 10) / 10  # round down to 0.1 V
 
     return Targets(
         soc=float(_round(soc)),

@@ -10,6 +10,13 @@
 - Mens batteriet lader ut senkes spenningsmålet (262) med forventet
   spenningsfall ved planlagt effekt (høyst 1,5 V, aldri under `min_soc`).
   Før stoppet Deye salget for tidlig fordi spenningen under last nådde målet.
+  Senkingen følger målt effekt (aldri mer enn planlagt), i steg på 0,1 V, og
+  262 skrives ikke på nytt for små endringer i den.
+- Redningsregelen slår inn under 28 % (korrigert), eller når ukorrigert
+  prosent er mer enn 4 under det, så et stort spenningsfall ikke skjuler et
+  tomt batteri.
+- Korrigeringen bruker bare invertere som svarer, og holder spenningen
+  innenfor gyldig område.
 
 ## 2.5.2
 

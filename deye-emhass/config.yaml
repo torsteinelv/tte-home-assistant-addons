@@ -65,7 +65,7 @@ schema:
     interval_minutes: "int(1,60)?"
     deadline_hour: "int(0,23)?"
     soc_final: "float(0.1,0.9)?"
-    battery_resistance_mohm: "float(0,50)?"
+    battery_resistance_mohm: "float(0,20)?"
     deferrable_loads:
       - hours_entity: str
         rush_entity: "str?"
