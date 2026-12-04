@@ -345,7 +345,10 @@ sensors:
   - 0x0040
   unit: kWh
   device_class: energy
-  state_class: total_increasing
+  # Net counter for the inverter's grid port: it counts down while the
+  # inverter charges the battery from the grid (measured 3-4 Dec 2026), so
+  # total_increasing would record every decrease as a meter glitch.
+  state_class: total
   scale: 0.1
   icon: mdi:transmission-tower
 - name: Total Load Power
