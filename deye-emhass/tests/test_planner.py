@@ -405,3 +405,17 @@ def test_rescue_margin_and_raw_guard():
     assert t.soc == 30 and t.charge_amps == 40 and not t.export
     t = targets_from_plan(plan, now, 30, 46.0, 230, 900, 40, 0.010, pack_w=8000, raw_soc=21)
     assert t.charge_amps == 40                                # big sag hides a low battery: raw guard
+
+
+def test_offset_capped_so_raw_guard_never_trips():
+    from app.planner import targets_from_plan
+    plan, now = _plan(5500, -3500, 0.30)
+    t = targets_from_plan(plan, now, 32, 47.0, 230, 900, 40, 0.020, pack_w=5500, raw_soc=28)
+    assert t.export is True and t.voltage_offset == -0.8   # cap (30-25)*0.168 = 0.84 -> 0.8
+
+
+def test_no_offset_in_load_following_rule():
+    from app.planner import targets_from_plan
+    plan, now = _plan(4000, 800, 0.30)   # battery helps while still buying
+    t = targets_from_plan(plan, now, 45, 48.0, 230, 900, 40, 0.010, pack_w=4000, raw_soc=40)
+    assert t.export is False and t.voltage_offset == 0

@@ -430,10 +430,14 @@ def targets_from_plan(plan: Plan | None, now: datetime, soc_pct: float | None,
     # at the power the battery actually delivers (never more than planned), at
     # the target's nominal voltage, in 0.1 V steps so it does not follow every
     # voltage wobble. The controller keeps the target above min_soc.
+    # Only while selling: the power is then steady, so the register is not
+    # rewritten with every change in the house load. Capped so the loaded
+    # voltage the inverter runs down to never trips the raw-SOC rescue guard.
     offset = 0.0
-    if amps == 0 and discharging and resistance_ohm > 0 and pack_w is not None and pack_w > 0:
+    if export and resistance_ohm > 0 and pack_w is not None and pack_w > 0:
         nominal_v = 42.0 + soc / 100 * 16.8
-        sag = min(min(p_batt, pack_w) / nominal_v * resistance_ohm, MAX_SAG_V)
+        guard_v = max(0.0, (soc - (RESCUE_SOC - RAW_RESCUE_MARGIN + 1)) * 0.168)
+        sag = min(min(p_batt, pack_w) / nominal_v * resistance_ohm, MAX_SAG_V, guard_v)
         offset = -int(sag * 10) / 10  # round down to 0.1 V
 
     return Targets(

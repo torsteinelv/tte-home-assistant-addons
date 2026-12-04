@@ -293,8 +293,15 @@ def main() -> int:
         regs = master.read(first, last)
         vb, vg = decode_sensor(v_batt_def, regs), decode_sensor(v_grid_def, regs)
         pw = decode_sensor(p_batt_def, regs)
-        sharing = 1 + sum(1 for i in inverters if i is not master and misses[i.name] == 0)
-        pack_w = pw * sharing if pw is not None else None
+        pack_w = pw
+        reg_p = p_batt_def.registers[0]
+        for other in inverters:
+            if other is master or pack_w is None:
+                continue
+            try:  # an inverter that does not answer counts as 0 W
+                pack_w += decode_sensor(p_batt_def, other.read(reg_p, reg_p)) or 0
+            except InverterError:
+                pass
         raw = soc = battery_soc(vb)
         if soc is not None:
             soc = battery_soc(resting_voltage(vb, pack_w, resistance_ohm))
