@@ -403,7 +403,7 @@ def main() -> int:
 
     log.info("Stopping")
     if controller:
-        controller.stop_export("add-on stopping")
+        controller.release("add-on stopping")
     if publisher:
         publisher.close()
     for inv in inverters:

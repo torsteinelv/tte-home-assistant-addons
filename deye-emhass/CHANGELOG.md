@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.7.0
+
+- Strømbrudd (nettspenning under 50 V, inverteren går som UPS): ladestrømmen
+  (210) settes til `max_charge_amps` i hver runde, før alt annet og også ved
+  feil, uten plan eller uten svar fra Home Assistant. Før skjedde det bare
+  når planen var fersk, så en feil eller gammel plan kunne la 210 stå på 0,
+  og solen kunne ikke lade batteriet.
+- Når pluginen stopper eller får feil, settes en ladestrøm pluginen selv har
+  senket tilbake til `max_charge_amps`. Innstillinger den aldri har rørt får
+  stå.
+
 ## 2.6.0
 
 - Batteriprosenten regnes fra spenningen korrigert for strømmen

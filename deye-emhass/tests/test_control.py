@@ -10,7 +10,7 @@ from app.inverter import InverterError
 class FakeInverter:
     def __init__(self, regs=None, corrupt=None, fail_reads=False, fail_writes=False):
         self.fail_writes = fail_writes
-        self.regs = {203: 5720, 204: 330, 205: 4500, 210: 0, 244: 2, 262: 5023, 274: 5, 280: 256, **(regs or {})}
+        self.regs = {150: 2300, 203: 5720, 204: 330, 205: 4500, 210: 0, 244: 2, 262: 5023, 274: 5, 280: 256, **(regs or {})}
         self.writes = []
         self.corrupt = corrupt or {}
         self.fail_reads = fail_reads
@@ -175,7 +175,7 @@ def test_one_bad_settings_read_is_not_a_fault():
 
 
 def test_repeated_bad_settings_fault_but_charging_untouched():
-    inv = FakeInverter({203: 9999, 210: 30})
+    inv = FakeInverter({203: 9999, 210: 30})  # 210 never written by us: left alone
     con, clock = ctl(inv)
     for _ in range(c.BAD_SETTINGS_BEFORE_FAULT):
         clock.t += 61
@@ -734,3 +734,74 @@ def test_sag_wobble_does_not_rewrite_target():
     clock.t += 61
     con.apply(Targets(soc=39, voltage_offset=-0.7))        # a real SOC step still goes through
     assert inv.regs[262] == c.soc_to_voltage(39) - 70
+
+
+# -- off-grid (UPS) charging guard ----------------------------------------------
+
+def test_off_grid_forces_max_charge_current_over_plan():
+    inv = FakeInverter({150: 0, 210: 0})
+    con, _ = ctl(inv, allow_export_mode=True)
+    con.apply(Targets(soc=40, charge_amps=0, export=True, plan_age_s=5))
+    assert inv.regs[210] == 40 and inv.regs[244] == 2
+
+
+def test_off_grid_forces_charging_even_while_faulted_or_without_inputs():
+    inv = FakeInverter({150: 0, 210: 0})
+    con, _ = ctl(inv)
+    con.fault = "something"
+    con.apply(None)
+    assert inv.regs[210] == 40
+    inv.regs[210] = 0
+    con.fault = None
+    con.apply(None)
+    assert inv.regs[210] == 40
+
+
+def test_grid_up_leaves_planned_current():
+    inv = FakeInverter({150: 2300, 210: 0})
+    con, _ = ctl(inv)
+    con.apply(Targets(charge_amps=0))
+    assert inv.regs[210] == 0
+
+
+def test_grid_voltage_read_error_does_not_block_control():
+    inv = FakeInverter({210: 0})
+    real = inv.read_one
+    inv.read_one = lambda r: (_ for _ in ()).throw(InverterError("x")) if r == 150 else real(r)
+    con, _ = ctl(inv)
+    con.apply(Targets(soc=60, charge_amps=8))
+    assert inv.regs[210] == 8
+
+
+def test_release_raises_charge_current_we_lowered():
+    inv = FakeInverter({210: 30})
+    con, _ = ctl(inv, allow_export_mode=True)
+    con.apply(Targets(charge_amps=0))
+    assert inv.regs[210] == 0
+    con.release("add-on stopping")
+    assert inv.regs[210] == 40 and inv.regs[244] == 2
+
+
+def test_release_leaves_charge_current_we_never_touched():
+    inv = FakeInverter({210: 0})
+    con, _ = ctl(inv, allow_export_mode=True)
+    con.release("add-on stopping")
+    assert inv.regs[210] == 0
+
+
+def test_dry_run_never_writes_charge_guard():
+    inv = FakeInverter({150: 0, 210: 0})
+    con, _ = ctl(inv, dry_run=True)
+    con.apply(Targets(charge_amps=0))
+    con.release("stop")
+    assert inv.writes == []
+
+
+def test_fault_raises_charge_current_we_lowered():
+    inv = FakeInverter({210: 30}, corrupt={262: 4900})
+    con, clock = ctl(inv)
+    con.apply(Targets(charge_amps=0))
+    assert inv.regs[210] == 0
+    clock.t += 61
+    con.apply(Targets(soc=60))
+    assert con.fault and inv.regs[210] == 40

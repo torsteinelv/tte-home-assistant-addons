@@ -30,6 +30,11 @@ Safety rules (hard-coded, options can only make them stricter):
   switched off is saved to disk before the first write, so a crash or a
   failed restore is repaired after the next start, also when export mode
   has been disallowed meanwhile. Dry run never switches them.
+* Off-grid (grid voltage below 50 V, inverter running as UPS) the charge
+  current (210) is set to max_charge_amps on every cycle, before anything
+  else and also while faulted or without a plan, so the sun can charge the
+  battery. When the add-on stops or faults, a charge current it lowered itself
+  goes back to max_charge_amps, so it never leaves its own 0 behind.
 * dry_run logs what would be written and writes nothing.
 """
 
@@ -54,6 +59,8 @@ REG_WORK_MODE = 244  # 0 = selling first, 2 = zero export to CT
 REG_TOU1_VOLTAGE = 262  # 0.01 V, time-of-use slot 1 battery target
 REG_TOU1_FLAGS = 274  # time-of-use slot 1: bit 0 grid charge, bit 2 gen charge
 GRID_CHARGE_BIT = 0x01
+REG_GRID_V = 150  # 0.1 V, grid voltage L1 (read only)
+OFF_GRID_V = 500  # below 50.0 V the grid counts as down
 REG_SPECIAL_FUNCTIONS = 280  # bit 8: grid peak shaving (single-phase hybrids)
 PEAK_SHAVING_BIT = 0x0100
 # Bits switched off while selling (and back on afterwards), per register
@@ -190,8 +197,60 @@ class Controller:
             os.close(fd)
 
     # -- public -------------------------------------------------------------
+    def grid_down(self) -> bool:
+        """True when the inverter reports no grid (running as UPS)."""
+        try:
+            return self.inv.read_one(REG_GRID_V) < OFF_GRID_V
+        except InverterError as err:
+            log.warning("Could not read grid voltage: %s", err)
+            return False
+
+    def ensure_charging(self, reason: str) -> bool:
+        """Charge current (210) to max_charge_amps, so PV can charge the battery.
+
+        Safe direction: always reads the register, not subject to rate limits or
+        caps. True when confirmed (or nothing to do).
+        """
+        want = int(self.limits.max_charge_amps)
+        try:
+            current = self.inv.read_one(REG_MAX_CHARGE_A)
+            if current >= want:
+                self._applied[REG_MAX_CHARGE_A] = current
+                return True
+            if self.dry_run:
+                log.info("[dry run] would write 210: %s -> %s (%s)", current, want, reason)
+                return False
+            log.warning("Charge current to %s A (%s): %s -> %s", want, reason, current, want)
+            self.inv.write_one(REG_MAX_CHARGE_A, want)
+            if self._read_until(REG_MAX_CHARGE_A, want) is True:
+                self._applied[REG_MAX_CHARGE_A] = want
+                self.last_action = f"210={want}"
+                return True
+        except InverterError as err:
+            log.error("Could not set charge current (%s): %s", reason, err)
+        return False
+
+    def _lowered_charging(self) -> bool:
+        """We set the charge current below max (so it is ours to raise again)."""
+        applied = self._applied.get(REG_MAX_CHARGE_A)
+        return applied is not None and applied < self.limits.max_charge_amps
+
+    def release(self, reason: str) -> None:
+        """Add-on stopping: no export, and a charge current we lowered goes back
+        to max, so the battery can charge from PV if the grid fails later."""
+        self.stop_export(reason)
+        if self._lowered_charging():
+            self.ensure_charging(reason)
+
     def apply(self, targets: Targets | None) -> None:
         """Bring the inverter towards targets. targets=None means inputs failed."""
+        off_grid = self.grid_down()
+        if off_grid:
+            # Before anything else, also while faulted or without inputs.
+            self.ensure_charging("grid down")
+            if targets is not None:
+                targets.charge_amps = float(self.limits.max_charge_amps)
+                targets.export = False
         if self.fault:
             # Keep making sure export is off, but don't hammer the inverter.
             if self._clock() >= self._next_try.get(-1, 0):
@@ -504,3 +563,5 @@ class Controller:
         self._notify(f"Deye-styringen er stoppet: {reason}. Start add-on på nytt etter sjekk.")
         self._applied.pop(REG_WORK_MODE, None)  # force a real check of 244
         self.stop_export("control fault")
+        if self._lowered_charging():
+            self.ensure_charging("control fault")
