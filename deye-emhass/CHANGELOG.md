@@ -17,6 +17,15 @@ Rettelser etter Fable-gjennomgang av salgsbitene (274 bit 0, 280 bit 8):
 - Dry run skriver aldri til 274/280.
 - Klarer den ikke å lagre tilstanden, selger den ikke.
 - `timeout` 30 → 60 s, så stoppen rekker å rydde.
+- Rydding etter en tidligere kjøring skjer også i dry run, og når styringen
+  er slått av (da bare 244 → 2 og bitene på, aldri noe annet).
+- Bitene leses på nytt før hvert salg, så en lesefeil kan ikke gi salg med
+  en bit på.
+- Gjenoppretting som ikke lykkes venter stadig lenger (1 min til 1 t) og gir
+  varsel i Home Assistant etter fem forsøk.
+- Ødelagt tilstandsfil gir gjenoppretting av begge biter i stedet for krasj.
+  Filen og mappen synkroniseres til disk.
+- Dry run fyller ikke lenger opp skrivegrensen per time.
 
 ## 2.5.0
 

@@ -154,11 +154,15 @@ class Controller:
                 regs = json.load(f).get("cleared", [])
         except FileNotFoundError:
             return set()
-        except (OSError, ValueError, AttributeError) as err:
+        except (OSError, ValueError, AttributeError, TypeError) as err:
             # Unknown state: assume the worst, restore both (only ever sets bits on).
             log.error("Could not read %s (%s), restoring all sell bits", self._state_path, err)
             return set(SELL_CLEAR_BITS)
-        return {r for r in regs if r in SELL_CLEAR_BITS}
+        try:
+            return {r for r in regs if r in SELL_CLEAR_BITS}
+        except TypeError as err:
+            log.error("Bad content in %s (%s), restoring all sell bits", self._state_path, err)
+            return set(SELL_CLEAR_BITS)
 
     def _save_cleared(self) -> None:
         if not self._state_path:
@@ -167,14 +171,20 @@ class Controller:
             try:
                 os.remove(self._state_path)
             except FileNotFoundError:
-                pass
-            return
-        tmp = self._state_path + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump({"cleared": sorted(self._cleared)}, f)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, self._state_path)
+                return
+        else:
+            tmp = self._state_path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump({"cleared": sorted(self._cleared)}, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self._state_path)
+        # Make the rename/removal itself durable (power loss right after).
+        fd = os.open(os.path.dirname(os.path.abspath(self._state_path)), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
     # -- public -------------------------------------------------------------
     def apply(self, targets: Targets | None) -> None:
@@ -186,11 +196,12 @@ class Controller:
                 self.stop_export("control fault")
             return
         now = self._clock()
-        if self._cleared and not self.limits.allow_export_mode \
+        if self._cleared and (self.dry_run or not self.limits.allow_export_mode) \
                 and now >= self._next_try.get(-2, 0):
-            # Left over from a run with export allowed: repair, then never touch.
+            # Left over from a run that sold for real: repair (real writes, also
+            # in dry run, only in the safe direction), then never touch.
             self._next_try[-2] = now + 60
-            self.stop_export("export mode no longer allowed")
+            self.repair("left over from an earlier run")
         if targets is None:
             if now - self._last_inputs_ok > self.limits.inputs_max_age_s:
                 self.stop_export("Home Assistant inputs unavailable")
@@ -215,6 +226,16 @@ class Controller:
                 # Communication problem: nothing confirmed, try again next cycle.
                 log.warning("Control step skipped: %s", err)
 
+    def repair(self, reason: str, attempts: int = 1) -> bool:
+        """Undo what an earlier run left: 244 back to zero export, then the sell
+        bits on. Real writes even in dry run and without allow_export_mode, but
+        only in the safe direction and only when the state file says so.
+        True when nothing is left."""
+        if not self._cleared:
+            return True
+        self.stop_export(reason, attempts=attempts)
+        return not self._cleared
+
     def stop_export(self, reason: str, attempts: int = 3, restore: bool = True) -> bool:
         """Make sure the inverter is not selling from the battery.
 
@@ -224,12 +245,13 @@ class Controller:
         sell bits we switched off are switched back on after that (best effort,
         retried on the next call while any are left).
         """
-        if self.dry_run or not (self.limits.allow_export_mode or self._cleared):
+        if not self._cleared and (self.dry_run or not self.limits.allow_export_mode):
             return False
         for attempt in range(attempts):
             try:
                 if self.inv.read_one(REG_WORK_MODE) == WORK_MODE_ZERO_EXPORT:
                     self._applied[REG_WORK_MODE] = WORK_MODE_ZERO_EXPORT
+                    self._forget_sell_bits()
                     if restore:
                         self._restore_sell_bits(reason)
                     return True
@@ -238,6 +260,7 @@ class Controller:
                 if self._read_until(REG_WORK_MODE, WORK_MODE_ZERO_EXPORT) is True:
                     self._applied[REG_WORK_MODE] = WORK_MODE_ZERO_EXPORT
                     self.last_action = "244=2"
+                    self._forget_sell_bits()
                     if restore:
                         self._restore_sell_bits(reason)
                     return True
@@ -254,10 +277,11 @@ class Controller:
 
         Only called once 244 is confirmed at zero export.
         """
-        if self.dry_run:
-            return
         for reg in sorted(self._cleared):
             bit = SELL_CLEAR_BITS[reg]
+            key = -1000 - reg  # back-off slot per register
+            if self._clock() < self._next_try.get(key, 0):
+                continue
             try:
                 current = self.inv.read_one(reg)
                 if not current & bit:
@@ -266,16 +290,34 @@ class Controller:
                                 reg, bit, reason, current, value)
                     self.inv.write_one(reg, value)
                     if self._read_until(reg, value) is not True:
-                        log.error("%s not confirmed back on, retrying later", reg)
+                        self._restore_failed(reg, "not confirmed back on")
                         continue
                     current = value
                 self._applied[reg] = current
                 self._cleared.discard(reg)
+                self._failures.pop(key, None)
+                self._next_try.pop(key, None)
                 self._save_cleared()
             except InverterError as err:
-                log.error("Could not switch %s back on: %s", reg, err)
+                self._restore_failed(reg, str(err))
             except OSError as err:
                 log.error("Could not save sell-bit state: %s", err)
+
+    def _restore_failed(self, reg: int, why: str) -> None:
+        key = -1000 - reg
+        fails = self._failures.get(key, 0) + 1
+        self._failures[key] = fails
+        self._next_try[key] = self._clock() + min(3600, 60 * 2 ** (fails - 1))
+        log.error("Could not switch %s back on (%s), try %s", reg, why, fails)
+        if fails == 5:
+            name = "Grid-lading (274)" if reg == REG_TOU1_FLAGS else "Grid Peak Shaving (280)"
+            self._notify(f"Deye: {name} ble slått av for salg og lar seg ikke slå på igjen. "
+                         "Sjekk innstillingen på panelet.")
+
+    def _forget_sell_bits(self) -> None:
+        """Not selling: the next sale must read the sell bits fresh."""
+        for reg in SELL_CLEAR_BITS:
+            self._applied.pop(reg, None)
 
     # -- steps --------------------------------------------------------------
     def _want_export(self, t: Targets) -> bool:
@@ -299,8 +341,10 @@ class Controller:
             try:
                 current = self.inv.read_one(reg)
                 if current & bit:
-                    # The live value wins over what we confirmed earlier.
-                    self._applied.pop(reg, None)
+                    # The live value wins over what we confirmed earlier (in dry
+                    # run the live bit never changes, so keep the simulated value).
+                    if not (self.dry_run and self._applied.get(reg) == current & ~bit):
+                        self._applied.pop(reg, None)
                     if not self.dry_run and reg not in self._cleared:
                         self._cleared.add(reg)
                         try:
