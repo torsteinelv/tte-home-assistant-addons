@@ -312,9 +312,16 @@ class Plan:
 
 
 class Emhass:
-    def __init__(self, url: str, session=None):
+    def __init__(self, url: str, session=None, token: str | None = None):
         self._url = url.rstrip("/")
         self._s = session or requests.Session()
+        if token:  # EMHASS >= 0.19 API auth
+            self._s.headers["Authorization"] = f"Bearer {token}"
+
+    def _get_json(self, path: str) -> dict:
+        r = self._s.get(f"{self._url}{path}", timeout=(5, 30))
+        r.raise_for_status()
+        return r.json()
 
     def optimize(self, payload: dict) -> None:
         r = self._s.post(f"{self._url}/action/naive-mpc-optim", json=payload, timeout=TIMEOUT)
@@ -326,14 +333,14 @@ class Emhass:
 
     def plan(self, requested_at: datetime) -> Plan | None:
         """The plan from our own naive-mpc-optim run, or None."""
-        run = self._s.get(f"{self._url}/api/v1/last-run", timeout=(5, 30)).json()
+        run = self._get_json("/api/v1/last-run")
         if run.get("status") != "ok":
             log.warning("EMHASS last run not ok: %s %s", run.get("status"), run.get("error_message"))
             return None
         if run.get("action") not in (None, "naive-mpc-optim"):
             log.warning("EMHASS last run was %s, not ours", run.get("action"))
             return None
-        body = self._s.get(f"{self._url}/api/v1/plan", timeout=(5, 30)).json()
+        body = self._get_json("/api/v1/plan")
         if body.get("status") != "ok" or not body.get("plan"):
             return None
         major = str(body.get("emhass_schema_version") or "0").split(".")[0]

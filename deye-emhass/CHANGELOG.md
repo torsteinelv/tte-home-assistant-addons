@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.8.0
+
+- Nytt valg `emhass.api_token` for EMHASS 0.19+, som krever token på API-et.
+  Det sendes som `Authorization: Bearer <token>` på alle kall. Tomt valg
+  sender ingen token, slik som før.
+- Svar med feilkode fra `/api/v1/last-run` og `/api/v1/plan`, for eksempel
+  401, regnes nå som feil og logges som det. Før ble de tolket som «ingen
+  plan».
+
 ## 2.7.0
 
 - Strømbrudd (nettspenning under 50 V, inverteren går som UPS): ladestrømmen
