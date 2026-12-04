@@ -1,5 +1,32 @@
 # Changelog
 
+## 2.5.1
+
+Rettelser etter Fable-gjennomgang av salgsbitene (274 bit 0, 280 bit 8):
+
+- Hvilke biter pluginen har slått av lagres i `/data/sell_bits.json` før
+  første skriving, og slås på igjen etter neste oppstart hvis et krasj, en
+  stopp eller en mislykket gjenoppretting etterlot dem av. Det skjer også
+  når salg ikke lenger er tillatt.
+- Bitene slås bare på igjen når 244 er bekreftet tilbake på nulleksport.
+- Bitene slås ikke lenger på bare fordi pluginen finner Selling First. Feil
+  og manuell Selling First på panelet lar dine egne innstillinger være.
+- Salg starter ikke når en bit er slått på igjen fra panelet mellom to salg
+  (gammel bekreftet verdi ble brukt).
+- Ingen veksling av, på, av når én av bitene ikke kan slås av.
+- Dry run skriver aldri til 274/280.
+- Klarer den ikke å lagre tilstanden, selger den ikke.
+- `timeout` 30 → 60 s, så stoppen rekker å rydde.
+- Rydding etter en tidligere kjøring skjer også i dry run, og når styringen
+  er slått av (da bare 244 → 2 og bitene på, aldri noe annet).
+- Bitene leses på nytt før hvert salg, så en lesefeil kan ikke gi salg med
+  en bit på.
+- Gjenoppretting som ikke lykkes venter stadig lenger (1 min til 1 t) og gir
+  varsel i Home Assistant etter fem forsøk.
+- Ødelagt tilstandsfil gir gjenoppretting av begge biter i stedet for krasj.
+  Filen og mappen synkroniseres til disk.
+- Dry run fyller ikke lenger opp skrivegrensen per time.
+
 ## 2.5.0
 
 - «Grid»-lading av var ikke nok, Deye solgte fortsatt ikke fra batteriet.

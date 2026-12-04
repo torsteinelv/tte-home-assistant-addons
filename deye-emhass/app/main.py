@@ -25,6 +25,7 @@ from .planner import (DeferrableLoad, InputError, Emhass, EmhassConfig, battery_
 
 log = logging.getLogger("deye")
 OPTIONS = Path(os.environ.get("CONFIG_PATH", "/data/options.json"))
+SELL_BITS_STATE = str(OPTIONS.parent / "sell_bits.json")  # survives restarts (/data)
 SUPERVISOR = "http://supervisor"
 
 
@@ -176,6 +177,23 @@ def mqtt_service(token: str) -> dict:
     return r.json()["data"]
 
 
+
+def repair_leftover_sell_bits(master, token) -> None:
+    """Control is off now, but an earlier run left sell bits off: repair them."""
+    msg = ("Deye: en tidligere kjøring slo av Grid-lading/peak shaving for salg, "
+           "og styringen er nå av. ")
+    if master is None:
+        log.error("Sell bits left off by an earlier run, but no inverter has control: true")
+        HomeAssistant(token).notify(msg + "Ingen inverter har control: true, sjekk panelet.")
+        return
+    fixer = Controller(master, ControlLimits(), dry_run=False, state_path=SELL_BITS_STATE)
+    for _ in range(5):
+        if fixer.repair("control is off, repairing an earlier run", attempts=3):
+            log.info("Sell bits left by an earlier run are restored")
+            return
+        time.sleep(10)
+    HomeAssistant(token).notify(msg + "Klarte ikke å slå dem på igjen, sjekk panelet.")
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, stream=sys.stdout,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -232,7 +250,8 @@ def main() -> int:
             plan_max_age_s=int(ctrl.get("plan_max_age_minutes", 15)) * 60,
         )
         controller = Controller(master, limits, dry_run=bool(ctrl.get("dry_run", True)),
-                                notify=HomeAssistant(token).notify)
+                                notify=HomeAssistant(token).notify,
+                                state_path=SELL_BITS_STATE)
         log.info("Control on %s, dry_run=%s, export mode %s", master.name,
                  controller.dry_run, "allowed" if limits.allow_export_mode else "off")
     entities = {
@@ -288,6 +307,9 @@ def main() -> int:
             worker = PlanWorker(em_cfg, Emhass(em_cfg.url), ha, inverter_volts)
             log.info("Control source: EMHASS at %s, every %s s, %s deferrable loads",
                      em_cfg.url, em_cfg.interval_s, len(loads))
+
+    if controller is None and os.path.exists(SELL_BITS_STATE):
+        repair_leftover_sell_bits(master, token)
 
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())

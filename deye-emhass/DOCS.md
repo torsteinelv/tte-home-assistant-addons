@@ -32,8 +32,9 @@ Mens den selger, slås «Grid»-lading i tidsluke 1 og «Grid Peak Shaving» av.
 I Selling First dekket Deye bare sin egen lastutgang og solgte ingenting
 (målt 3. desember 2026); peak shaving hindrer salg fra batteriet. Begge slås
 på igjen med en gang salget stopper, når pluginen stopper, ved feil, og hvis
-pluginen finner inverteren i salgsmodus den ikke satte selv (f.eks. etter et
-krasj). Salg starter først når begge er bekreftet av. Taket mot nettet
+pluginen har krasjet (hvilke biter den slo av lagres i `/data/sell_bits.json`).
+De slås bare på igjen hvis det var pluginen som slo dem av. Salg starter
+først når begge er bekreftet av. Taket mot nettet
 ligger uansett i EMHASS (`maximum_power_from_grid`).
 
 Sikringer:
