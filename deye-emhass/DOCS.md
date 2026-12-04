@@ -151,6 +151,7 @@ Assistant; før den er kjent optimeres det ikke.
 | `emhass.interval_minutes` | 5 | |
 | `emhass.deadline_hour` | 8 | Frist for utsatte laster (Tesla, bereder) |
 | `emhass.soc_final` | 0.5 | |
+| `emhass.battery_resistance_mohm` | 10 | Indre motstand i batteribanken. Brukes til å korrigere spenningen for strømmen før den gjøres om til prosent, og til å senke målet med spenningsfallet når batteriet lader ut. 0 slår av. |
 | `dump_registers` | | Bare lesing, f.eks. `140-180,244-285`, logges ved oppstart |
 
 ## Forhold til deye-solarmanpy

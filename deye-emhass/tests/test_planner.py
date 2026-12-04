@@ -352,3 +352,46 @@ def test_sun_charging_while_buying_keeps_current_target():
     plan, now = plan_with([row])
     t = T(plan, now, soc=50)
     assert (t.soc, t.charge_amps) == (50, 40)  # PV may charge, no grid top-up
+
+
+# -- voltage sag compensation ----------------------------------------------------
+
+def test_resting_voltage_corrects_both_ways():
+    from app.planner import resting_voltage
+    # 2 inverters x 1900 W discharge at 48 V = ~79 A, x 0.010 ohm = +0.79 V
+    assert abs(resting_voltage(48.0, 1900, 2, 0.010) - 48.79) < 0.01
+    # charging reads high, corrected down
+    assert abs(resting_voltage(50.0, -2000, 2, 0.010) - 49.2) < 0.01
+    # capped
+    assert resting_voltage(48.0, 20000, 2, 0.010) == 49.5
+    # off / missing data: unchanged
+    assert resting_voltage(48.0, 1900, 2, 0.0) == 48.0
+    assert resting_voltage(48.0, None, 2, 0.010) == 48.0
+    assert resting_voltage(None, 1900, 2, 0.010) is None
+
+
+def _sell_plan():
+    from datetime import datetime, timezone
+    from app.planner import Plan
+    now = datetime(2026, 12, 4, 13, 0, tzinfo=timezone.utc)
+    row = {"timestamp": now.isoformat(), "P_batt": 3800, "P_grid": -1500, "SOC_opt": 0.40}
+    return Plan(generated_at=now, rows=[row]), now
+
+
+def test_sell_target_lowered_by_expected_sag():
+    from app.planner import targets_from_plan
+    plan, now = _sell_plan()
+    t = targets_from_plan(plan, now, 45, 48.0, 230, 900, 40, resistance_ohm=0.010)
+    assert t.export is True
+    assert abs(t.voltage_offset - (-3800 / 48.0 * 0.010)) < 0.01
+
+
+def test_no_offset_without_resistance_or_when_charging():
+    from datetime import datetime, timezone
+    from app.planner import Plan, targets_from_plan
+    plan, now = _sell_plan()
+    assert targets_from_plan(plan, now, 45, 48.0, 230, 900, 40).voltage_offset == 0
+    row = {"timestamp": now.isoformat(), "P_batt": -3500, "P_grid": 6000, "SOC_opt": 0.6}
+    t = targets_from_plan(Plan(generated_at=now, rows=[row]), now, 45, 48.0, 230, 900, 40,
+                          resistance_ohm=0.010)
+    assert t.voltage_offset == 0

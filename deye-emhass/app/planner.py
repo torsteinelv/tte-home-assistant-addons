@@ -37,6 +37,7 @@ MIN_PV_STEPS = 8  # 4 h of future PV forecast
 TIMEOUT = (5, 180)  # connect, read
 GRID_IDLE_W = 100  # plan grid import up to this counts as "not buying"
 BATT_IDLE_W = 100  # plan battery power within this counts as resting
+MAX_SAG_V = 1.5  # cap for the voltage correction from battery current (both ways)
 
 
 class InputError(ValueError):
@@ -252,6 +253,22 @@ def publish_ids(prefix: str, n_deferrable: int) -> dict:
     }
 
 
+def resting_voltage(battery_v: float | None, battery_w: float | None, n_inverters: int,
+                    resistance_ohm: float) -> float | None:
+    """Estimate the pack voltage without load: the measured voltage sags while
+    discharging and rises while charging by about current x internal resistance.
+
+    battery_w is one inverter's battery power (positive = discharging); the
+    inverters in parallel share the load about equally, so the pack current is
+    n_inverters times that. The correction is capped at MAX_SAG_V. Without a
+    usable power reading or with resistance 0 the measured voltage is returned.
+    """
+    if battery_v is None or battery_w is None or resistance_ohm <= 0 or battery_v <= 0:
+        return battery_v
+    current = battery_w * max(n_inverters, 1) / battery_v
+    return battery_v + min(max(current * resistance_ohm, -MAX_SAG_V), MAX_SAG_V)
+
+
 def battery_soc(battery_v: float | None) -> float | None:
     """SOC % from pack voltage, same linear 14S mapping as the HA sensor, rounded."""
     if battery_v is None or not BATTERY_V_RANGE[0] <= battery_v <= BATTERY_V_RANGE[1]:
@@ -352,7 +369,8 @@ def grid_charge_w(row: dict, p_batt: float) -> float:
 
 def targets_from_plan(plan: Plan | None, now: datetime, soc_pct: float | None,
                       battery_v: float | None, grid_v: float | None,
-                      max_age_s: float, max_amps: int = 40) -> Targets | None:
+                      max_age_s: float, max_amps: int = 40,
+                      resistance_ohm: float = 0.0) -> Targets | None:
     """Turn the plan row for now into targets (rules below and in DOCS.md).
 
     None means "inputs failed" (controller goes safe after a while); a Targets
@@ -403,9 +421,17 @@ def targets_from_plan(plan: Plan | None, now: datetime, soc_pct: float | None,
     if grid_v is not None and grid_v < 50:        # grid down: charge what we can
         amps = max_amps
 
+    # The inverter compares the voltage under load with the target, so while
+    # discharging it stops early by the voltage sag. Lower the target by the
+    # expected sag at the planned power (the controller keeps it above min_soc).
+    offset = 0.0
+    if amps == 0 and discharging and resistance_ohm > 0 and battery_v > 0:
+        offset = -min(p_batt / battery_v * resistance_ohm, MAX_SAG_V)
+
     return Targets(
         soc=float(_round(soc)),
         charge_amps=float(_round(amps)),
         export=export,
         plan_age_s=age,
+        voltage_offset=round(offset, 2),
     )

@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.6.0
+
+- Batteriprosenten regnes fra spenningen korrigert for strømmen
+  (spenning + strøm x indre motstand, `emhass.battery_resistance_mohm`,
+  standard 10 mΩ, 0 slår av). Før hoppet prosenten ca. ±6 % mellom lading og
+  utlading med 4 kW, så EMHASS-planen vekslet mellom å lade og selge flere
+  ganger i timen.
+- Mens batteriet lader ut senkes spenningsmålet (262) med forventet
+  spenningsfall ved planlagt effekt (høyst 1,5 V, aldri under `min_soc`).
+  Før stoppet Deye salget for tidlig fordi spenningen under last nådde målet.
+
 ## 2.5.2
 
 - `Total Grid Production` (0x3F/0x40) har `state_class: total` i stedet for

@@ -21,6 +21,7 @@ from .hass import HomeAssistant, read_targets
 from .inverter import Inverter, InverterConfig, InverterError
 from .mqtt import Publisher
 from .planner import (DeferrableLoad, InputError, Emhass, EmhassConfig, battery_soc, build_payload,
+                      resting_voltage,
                       publish_ids, targets_from_plan)
 
 log = logging.getLogger("deye")
@@ -275,12 +276,23 @@ def main() -> int:
     worker = None
     by_name = {d.name: d for d in rmap.sensors}
     v_batt_def, v_grid_def = by_name["Battery Voltage"], by_name["Grid Voltage L1"]
+    p_batt_def = by_name["Battery Power"]
+    resistance_ohm = float(em_opts.get("battery_resistance_mohm", 0) or 0) / 1000
 
     def inverter_volts():
-        """(battery V, SOC %, grid V); SOC None when the voltage is implausible."""
-        regs = master.read(v_grid_def.registers[0], v_batt_def.registers[0])
+        """(battery V, SOC %, grid V); SOC None when the voltage is implausible.
+
+        The SOC uses the voltage corrected for the battery current (resting
+        voltage), so it does not jump with the load.
+        """
+        first = min(v_grid_def.registers[0], v_batt_def.registers[0], p_batt_def.registers[0])
+        last = max(v_grid_def.registers[0], v_batt_def.registers[0], p_batt_def.registers[0])
+        regs = master.read(first, last)
         vb, vg = decode_sensor(v_batt_def, regs), decode_sensor(v_grid_def, regs)
+        pw = decode_sensor(p_batt_def, regs)
         soc = battery_soc(vb)
+        if soc is not None:
+            soc = battery_soc(resting_voltage(vb, pw, len(inverters), resistance_ohm))
         if soc is None:
             log.warning("Implausible battery voltage %s V", vb)
         return vb, soc, vg
@@ -365,7 +377,8 @@ def main() -> int:
             controller.apply(targets_from_plan(worker.plan, datetime.now(timezone.utc), soc,
                                                vb, vg,
                                                controller.limits.plan_max_age_s,
-                                               controller.limits.max_charge_amps))
+                                               controller.limits.max_charge_amps,
+                                               resistance_ohm))
 
     while not stop.is_set():
         started = time.monotonic()
