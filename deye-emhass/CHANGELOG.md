@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.9.0
+
+- Færre skrivinger når planen lages på nytt hvert 5. minutt. SOC-målet (262)
+  endres ikke for mindre enn 2 % (0,34 V), og ladestrømmen (210) ikke for
+  mindre enn 3 A. Et register som ble skrevet for under 10 minutter siden,
+  venter med neste endring.
+- Unntak som skrives med en gang: nødlading (lav SOC), strømbrudd, start
+  eller stopp av salg, og lavere ladestrøm. Lavere ladestrøm betyr mindre
+  strøm fra nettet, så det å vente kan aldri øke effekttoppen.
+- Før ble 262 og 210 skrevet 10–15 ganger i timen mens batteriet ladet om
+  natten, mest fordi målet fulgte SOC opp ett og ett prosentpoeng.
+
 ## 2.8.0
 
 - Nytt valg `emhass.api_token` for EMHASS 0.19+, som krever token på API-et.

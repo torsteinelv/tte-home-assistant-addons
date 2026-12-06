@@ -90,6 +90,14 @@ WRITABLE = {
 
 MIN_SECONDS_BETWEEN_WRITES = 60
 SAG_DEADBAND = 15  # 0.01 V; below one SOC step (16.8), so real target changes still go through
+# Fewer writes from re-planning: each new plan (every 5 min) moves the SOC target
+# and charge current a little. Small changes are skipped, and a register that was
+# written less than CALM_SECONDS ago waits. Not for urgent targets (rescue, grid
+# down, export switching on or off) or a lower charge current (less grid power,
+# so the capacity tariff is never put at risk by waiting).
+SOC_DEADBAND = 34  # 0.01 V, two SOC steps
+AMPS_DEADBAND = 3
+CALM_SECONDS = 600
 MAX_WRITES_PER_HOUR = 40
 READBACK_TRIES = 3
 BAD_SETTINGS_BEFORE_FAULT = 3
@@ -115,6 +123,8 @@ class Targets:
     plan_age_s: float | None = None
     # Volts to lower the voltage target by (sag while discharging), -1.5..0.
     voltage_offset: float = 0.0
+    # Write at once, no deadband or calm period (rescue, grid down).
+    urgent: bool = False
 
 
 def soc_to_voltage(soc: float) -> int:
@@ -146,6 +156,7 @@ class Controller:
         self._notify = notify or (lambda msg: None)
         self._applied: dict[int, int] = {}  # last value we confirmed per register
         self._next_try: dict[int, float] = {}
+        self._last_write: dict[int, float] = {}
         self._failures: dict[int, int] = {}
         self._writes: deque[float] = deque()
         self._last_inputs_ok = clock()
@@ -263,6 +274,7 @@ class Controller:
             if targets is not None:
                 targets.charge_amps = float(self.limits.max_charge_amps)
                 targets.export = False
+                targets.urgent = True
         if self.fault:
             # Keep making sure export is off, but don't hammer the inverter.
             if self._clock() >= self._next_try.get(-1, 0):
@@ -477,6 +489,8 @@ class Controller:
             log.warning("Ignoring voltage offset %s", offset)
         if self._applied.get(REG_TOU1_VOLTAGE) == volt:
             return
+        if self._calm(REG_TOU1_VOLTAGE, volt, t, SOC_DEADBAND):
+            return
         regs = self.inv.read(REG_BATTERY_FLOAT_V, REG_BATTERY_EMPTY_V)
         floor, ceiling = regs[REG_BATTERY_EMPTY_V], regs[REG_BATTERY_FLOAT_V]
         if not HARD_VOLTAGE_RANGE[0] <= floor < ceiling <= HARD_VOLTAGE_RANGE[1]:
@@ -499,7 +513,31 @@ class Controller:
             log.warning("Ignoring charge current %s (allowed 0-%s)", amps,
                         self.limits.max_charge_amps)
             return
-        self._set(REG_MAX_CHARGE_A, int(amps))
+        value = int(amps)
+        applied = self._applied.get(REG_MAX_CHARGE_A)
+        if applied is not None and value < applied:
+            # Less charging: at once, only tiny steps are skipped (never to 0).
+            if value > 0 and applied - value < AMPS_DEADBAND and not self._urgent(t):
+                return
+        elif self._calm(REG_MAX_CHARGE_A, value, t, AMPS_DEADBAND):
+            return
+        self._set(REG_MAX_CHARGE_A, value)
+
+    def _urgent(self, t: Targets) -> bool:
+        """Rescue / grid down, or export about to switch on or off."""
+        if t.urgent:
+            return True
+        selling = self._applied.get(REG_WORK_MODE) == WORK_MODE_EXPORT
+        return t.export is not None and bool(t.export) != selling
+
+    def _calm(self, reg: int, value: int, t: Targets, deadband: int) -> bool:
+        """True when this change should wait: small, or reg was written recently."""
+        applied = self._applied.get(reg)
+        if applied is None or applied == value or self._urgent(t):
+            return False
+        if abs(value - applied) < deadband and value != 0 and applied != 0:
+            return True
+        return self._clock() - self._last_write.get(reg, -math.inf) < CALM_SECONDS
 
     # -- internals ----------------------------------------------------------
     def _set(self, reg: int, value: int) -> None:
@@ -524,6 +562,7 @@ class Controller:
             log.warning("Hourly write cap reached, %s=%s postponed", reg, value)
             raise Postponed
         self._writes.append(now)
+        self._last_write[reg] = now
         self._next_try[reg] = now + MIN_SECONDS_BETWEEN_WRITES
         if self.dry_run:
             log.info("[dry run] would write %s: %s -> %s", reg, current, value)

@@ -81,12 +81,12 @@ def test_readback_mismatch_latches_and_stops_writes():
 def test_rate_limit_per_register():
     inv = FakeInverter()
     con, clock = ctl(inv)
+    con.apply(Targets(charge_amps=20))
     con.apply(Targets(charge_amps=8))
-    con.apply(Targets(charge_amps=9))
-    assert inv.writes == [(210, 8)]
+    assert inv.writes == [(210, 20)]
     clock.t += 61
-    con.apply(Targets(charge_amps=9))
-    assert inv.writes[-1] == (210, 9)
+    con.apply(Targets(charge_amps=8))
+    assert inv.writes[-1] == (210, 8)
 
 
 
@@ -158,7 +158,7 @@ def test_voltage_never_above_battery_float_or_below_empty():
     con, clock = ctl(inv)
     con.apply(Targets(soc=90))
     assert inv.writes == [(262, 5500)]
-    clock.t += 61
+    clock.t += c.CALM_SECONDS + 1
     con.apply(Targets(soc=20))
     assert inv.writes[-1] == (262, 5300)
 
@@ -217,7 +217,7 @@ def test_hourly_cap_postpones_without_fault():
     con, clock = ctl(inv)
     for i in range(c.MAX_WRITES_PER_HOUR + 10):
         clock.t += 61
-        con.apply(Targets(charge_amps=i % 2 + 1))
+        con.apply(Targets(charge_amps=10 + i % 2 * 10, urgent=True))
     assert con.fault is None
     assert len(inv.writes) == c.MAX_WRITES_PER_HOUR
 
@@ -227,7 +227,7 @@ def test_dry_run_counts_toward_cap():
     con, clock = ctl(inv, dry_run=True)
     for i in range(c.MAX_WRITES_PER_HOUR + 10):
         clock.t += 61
-        con.apply(Targets(charge_amps=i % 2 + 1))
+        con.apply(Targets(charge_amps=10 + i % 2 * 10, urgent=True))
     assert len(con._writes) == c.MAX_WRITES_PER_HOUR and inv.writes == []
 
 
@@ -249,9 +249,9 @@ def test_manual_change_is_not_reverted_until_target_changes():
     clock.t += 61
     con.apply(Targets(charge_amps=8))
     assert inv.regs[210] == 0
-    clock.t += 61
-    con.apply(Targets(charge_amps=9))
-    assert inv.regs[210] == 9
+    clock.t += c.CALM_SECONDS
+    con.apply(Targets(charge_amps=20))
+    assert inv.regs[210] == 20
 
 
 def test_inputs_lost_only_switches_export_off():
@@ -473,7 +473,7 @@ def test_fault_restores_grid_charge():
     con.apply(Targets(export=True, soc=40, plan_age_s=5))
     assert inv.regs[274] == 4
     inv.corrupt = {262: 4900}
-    clock.t += 61
+    clock.t += c.CALM_SECONDS + 1
     con.apply(Targets(export=True, soc=60, plan_age_s=5))
     assert con.fault and inv.regs[244] == 2 and inv.regs[274] == 5
 
@@ -732,9 +732,9 @@ def test_sag_wobble_does_not_rewrite_target():
         clock.t += 61
         con.apply(Targets(soc=40, voltage_offset=off))
     assert len(inv.writes) == n
-    clock.t += 61
-    con.apply(Targets(soc=39, voltage_offset=-0.7))        # a real SOC step still goes through
-    assert inv.regs[262] == c.soc_to_voltage(39) - 70
+    clock.t += c.CALM_SECONDS
+    con.apply(Targets(soc=37, voltage_offset=-0.7))        # a real SOC change still goes through
+    assert inv.regs[262] == c.soc_to_voltage(37) - 70
 
 
 # -- off-grid (UPS) charging guard ----------------------------------------------
@@ -846,3 +846,69 @@ def test_fault_raises_charge_current_we_lowered():
     clock.t += 61
     con.apply(Targets(soc=60))
     assert con.fault and inv.regs[210] == 40
+
+
+# -- fewer writes from re-planning ---------------------------------------------
+
+def test_small_soc_change_is_skipped():
+    inv = FakeInverter()
+    con, clock = ctl(inv)
+    con.apply(Targets(soc=50))
+    n = len(inv.writes)
+    for soc in (51, 49, 51):                    # one SOC step, every new plan
+        clock.t += c.CALM_SECONDS + 1
+        con.apply(Targets(soc=soc))
+    assert len(inv.writes) == n
+
+
+def test_large_soc_change_waits_for_calm_period():
+    inv = FakeInverter()
+    con, clock = ctl(inv)
+    con.apply(Targets(soc=50))
+    clock.t += 61
+    con.apply(Targets(soc=60))
+    assert inv.regs[262] == c.soc_to_voltage(50)
+    clock.t += c.CALM_SECONDS
+    con.apply(Targets(soc=60))
+    assert inv.regs[262] == c.soc_to_voltage(60)
+
+
+def test_urgent_target_skips_deadband_and_calm_period():
+    inv = FakeInverter()
+    con, clock = ctl(inv)
+    con.apply(Targets(soc=31, charge_amps=0))
+    clock.t += 61
+    con.apply(Targets(soc=30, charge_amps=40, urgent=True))   # rescue
+    assert inv.regs[262] == c.soc_to_voltage(30) and inv.regs[210] == 40
+
+
+def test_lower_charge_current_at_once_higher_waits():
+    inv = FakeInverter()
+    con, clock = ctl(inv)
+    con.apply(Targets(charge_amps=39))
+    clock.t += 61
+    con.apply(Targets(charge_amps=38))          # tiny step: skipped
+    assert inv.regs[210] == 39
+    con.apply(Targets(charge_amps=19))          # less grid power: at once
+    assert inv.regs[210] == 19
+    clock.t += 61
+    con.apply(Targets(charge_amps=39))          # more grid power: waits
+    assert inv.regs[210] == 19
+    clock.t += c.CALM_SECONDS
+    con.apply(Targets(charge_amps=39))
+    assert inv.regs[210] == 39
+    clock.t += 61
+    con.apply(Targets(charge_amps=1))           # stopping goes through, any size
+    con.apply(Targets(charge_amps=0))
+    clock.t += 61
+    con.apply(Targets(charge_amps=0))
+    assert inv.regs[210] == 0
+
+
+def test_soc_floor_written_at_once_when_selling_starts():
+    inv = FakeInverter()
+    con, clock = ctl(inv, allow_export_mode=True)
+    con.apply(Targets(soc=80, charge_amps=0, export=False, plan_age_s=5))
+    clock.t += 61
+    con.apply(Targets(soc=60, charge_amps=0, export=True, plan_age_s=5))
+    assert inv.regs[262] == c.soc_to_voltage(60) and inv.regs[244] == 0
