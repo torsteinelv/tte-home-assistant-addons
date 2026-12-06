@@ -429,8 +429,9 @@ def targets_from_plan(plan: Plan | None, now: datetime, soc_pct: float | None,
         soc, amps, export = max(plan_soc, 30), 0, False
     else:                                         # hold the battery for later
         soc, amps, export = max(soc_pct, 30), 0, False
+    urgent = soc_pct < RESCUE_SOC or low_raw
     if grid_v is not None and grid_v < 50:        # grid down: charge what we can
-        amps = max_amps
+        amps, urgent = max_amps, True
 
     # The inverter compares the voltage under load with the target, so while
     # discharging it stops early by the voltage sag. Lower the target by the sag
@@ -453,4 +454,5 @@ def targets_from_plan(plan: Plan | None, now: datetime, soc_pct: float | None,
         export=export,
         plan_age_s=age,
         voltage_offset=round(offset, 2),
+        urgent=urgent,
     )

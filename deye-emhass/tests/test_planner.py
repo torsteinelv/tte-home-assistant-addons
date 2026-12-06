@@ -427,10 +427,13 @@ def test_rescue_margin_and_raw_guard():
     plan, now = _plan(3800, -1500, 0.30)
     t = targets_from_plan(plan, now, 29, 47.0, 230, 900, 40, 0.010, pack_w=3800, raw_soc=25)
     assert t.export is True                                   # 29 >= 28 and raw 25+4 >= 28
+    assert not t.urgent
     t = targets_from_plan(plan, now, 27, 47.0, 230, 900, 40, 0.010, pack_w=3800, raw_soc=25)
-    assert t.soc == 30 and t.charge_amps == 40 and not t.export
+    assert t.soc == 30 and t.charge_amps == 40 and not t.export and t.urgent
     t = targets_from_plan(plan, now, 30, 46.0, 230, 900, 40, 0.010, pack_w=8000, raw_soc=21)
-    assert t.charge_amps == 40                                # big sag hides a low battery: raw guard
+    assert t.charge_amps == 40 and t.urgent                   # big sag hides a low battery: raw guard
+    t = targets_from_plan(plan, now, 60, 50.0, 20, 900, 40, 0.010, pack_w=0, raw_soc=60)
+    assert t.charge_amps == 40 and t.urgent                   # grid down
 
 
 def test_offset_capped_so_raw_guard_never_trips():
