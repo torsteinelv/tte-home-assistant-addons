@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.10.0
+
+- Nytt valg `emhass.dev_url` (og `dev_api_token`, `dev_publish_prefix`, standard
+  `dev_`): en ekstra EMHASS-instans som får nøyaktig samme data i hver runde
+  og publiserer planen sin som `sensor.dev_*`. Den brukes bare til å
+  sammenligne, for eksempel en annen lastprognose. Ingenting styres etter den,
+  og feil der logges bare som en advarsel.
+
 ## 2.9.0
 
 - Færre skrivinger når planen lages på nytt hvert 5. minutt. SOC-målet (262)
