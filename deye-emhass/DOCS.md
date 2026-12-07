@@ -148,6 +148,9 @@ Assistant; før den er kjent optimeres det ikke.
 | `emhass.url` | | F.eks. `http://10.10.0.29` |
 | `emhass.api_token` | | Token for EMHASS 0.19+ (`EMHASS_API_TOKEN` hos EMHASS). Sendes som `Authorization: Bearer`. Tom = ingen token |
 | `emhass.publish_prefix` | (av) | Publiser planen som `sensor.<prefix>*`; `""` = vanlige navn |
+| `emhass.dev_url` | | EMHASS-instans til sammenligning, f.eks. `http://10.10.0.29`. Den får samme data som den ekte i hver runde og publiserer planen med `dev_publish_prefix`. Ingenting styres etter den, og feil der påvirker ikke styringen |
+| `emhass.dev_api_token` | | Token for dev-instansen |
+| `emhass.dev_publish_prefix` | `dev_` | |
 | `emhass.deferrable_loads` | bereder + bil | Liste med `hours_entity` og valgfri `rush_entity` |
 | `emhass.interval_minutes` | 5 | |
 | `emhass.deadline_hour` | 8 | Frist for utsatte laster (Tesla, bereder) |

@@ -112,8 +112,11 @@ class SensorFilter:
 class PlanWorker:
     """Runs the EMHASS optimisation in the background; the main loop only reads .plan."""
 
-    def __init__(self, cfg, emhass, ha, volts):
+    def __init__(self, cfg, emhass, ha, volts, shadow=None, shadow_prefix="dev_"):
         self.cfg, self._em, self._ha, self._volts = cfg, emhass, ha, volts
+        # A second EMHASS (dev) that gets the same payload and publishes its plan
+        # under shadow_prefix. Only for comparing; nothing is ever controlled by it.
+        self._shadow, self._shadow_prefix = shadow, shadow_prefix
         self._lock = threading.Lock()
         self._plan = None
         self._tz = None
@@ -156,6 +159,22 @@ class PlanWorker:
         except InputError as err:
             log.warning("Not optimising: %s", err)
             return False
+        try:
+            return self._refresh_main(payload, now)
+        finally:
+            self._refresh_shadow(payload)
+
+    def _refresh_shadow(self, payload: dict) -> None:
+        """Same payload to the dev EMHASS; its failures never touch the real plan."""
+        if self._shadow is None:
+            return
+        try:
+            self._shadow.optimize(payload)
+            self._shadow.publish(publish_ids(self._shadow_prefix, len(self.cfg.deferrable_loads)))
+        except Exception as err:  # noqa: BLE001 - dev must never break control
+            log.warning("Dev EMHASS failed: %s", err)
+
+    def _refresh_main(self, payload: dict, now: datetime) -> bool:
         self._em.optimize(payload)
         plan = self._em.plan(now)
         if plan is None:
@@ -331,7 +350,13 @@ def main() -> int:
                 ts_round=em_opts.get("ts_round", "first"),
             )
             emhass = Emhass(em_cfg.url, token=em_opts.get("api_token") or None)
-            worker = PlanWorker(em_cfg, emhass, ha, inverter_volts)
+            shadow = None
+            if em_opts.get("dev_url"):
+                shadow = Emhass(em_opts["dev_url"], token=em_opts.get("dev_api_token") or None)
+                log.info("Dev EMHASS at %s gets the same payload, published as sensor.%s*",
+                         em_opts["dev_url"], em_opts.get("dev_publish_prefix") or "dev_")
+            worker = PlanWorker(em_cfg, emhass, ha, inverter_volts, shadow=shadow,
+                                shadow_prefix=em_opts.get("dev_publish_prefix") or "dev_")
             log.info("Control source: EMHASS at %s, every %s s, %s deferrable loads",
                      em_cfg.url, em_cfg.interval_s, len(loads))
 

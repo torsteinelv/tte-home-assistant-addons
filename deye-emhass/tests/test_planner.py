@@ -448,3 +448,42 @@ def test_no_offset_in_load_following_rule():
     plan, now = _plan(4000, 800, 0.30)   # battery helps while still buying
     t = targets_from_plan(plan, now, 45, 48.0, 230, 900, 40, 0.010, pack_w=4000, raw_soc=40)
     assert t.export is False and t.voltage_offset == 0
+
+
+class FakeShadow:
+    def __init__(self, fail=False):
+        self.calls, self.fail = [], fail
+
+    def optimize(self, payload):
+        self.calls.append(("optimize", payload))
+        if self.fail:
+            raise RuntimeError("dev is down")
+
+    def publish(self, ids):
+        self.calls.append(("publish", ids))
+
+
+def _worker_with_shadow(server, monkeypatch, shadow):
+    from app import main
+    plan_time = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    FakeEmhass.plan = {**FakeEmhass.plan, "generated_at": plan_time}
+    monkeypatch.setattr("app.planner.floor_step", lambda now: NOW.replace(minute=45, second=0))
+    import app.planner as pl
+    real_build = pl.build_payload
+    monkeypatch.setattr(main, "build_payload", lambda st, c, soc, now, tz: real_build(st, c, soc, NOW, tz))
+    return main.PlanWorker(EmhassConfig(url=server, publish_prefix=""), Emhass(server),
+                           FakeHA(FIX["states"]), lambda: (50.2, 49.0, 230), shadow=shadow)
+
+
+def test_shadow_gets_same_payload_and_publishes_with_dev_prefix(server, monkeypatch):
+    shadow = FakeShadow()
+    w = _worker_with_shadow(server, monkeypatch, shadow)
+    assert w.refresh() is True and w.plan is not None
+    real_payload = next(p for path, p in FakeEmhass.calls if path == "/action/naive-mpc-optim")
+    assert shadow.calls[0] == ("optimize", real_payload)
+    assert shadow.calls[1][1]["custom_load_forecast_id"]["entity_id"] == "sensor.dev_p_load_forecast"
+
+
+def test_shadow_failure_does_not_touch_real_plan(server, monkeypatch):
+    w = _worker_with_shadow(server, monkeypatch, FakeShadow(fail=True))
+    assert w.refresh() is True and w.plan is not None
